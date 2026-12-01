@@ -4,7 +4,7 @@
 //                                                       driver and install it for the layer
 //   3dvision-tool status                                is the emitter connected / usable?
 //   3dvision-tool upload                                load the firmware now
-//   3dvision-tool test [seconds] [hz]                   drive the glasses without a game
+//   3dvision-tool test [seconds] [hz] [repeat]          drive the glasses without a game
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -124,8 +124,11 @@ static int Upload() {
   return 0;
 }
 
-// free-running test: no display sync, just alternate the shutters at `hz`
-static int Test(double seconds, double hz) {
+// free-running test: no display sync, just alternate the shutters at `hz`.
+// repeat > 1: each eye for `repeat` emitter periods in a row (120 Hz with repeat 2 = the eyes
+// alternating at 60 Hz, as the Master System 3-D glasses: the glasses still see a 120 Hz signal)
+static int Test(double seconds, double hz, int repeat) {
+  if (repeat < 1) repeat = 1;
   Emitter em;
   std::string err;
   if (!em.Open(&err)) {
@@ -138,6 +141,9 @@ static int Test(double seconds, double hz) {
   }
   printf("glasses running at %.1f Hz for %.0f s (they should darken / flicker slightly).\n"
          "Turn the wheel or press the button on the emitter to test them.\n", hz, seconds);
+  if (repeat > 1)
+    printf("each eye %d periods in a row: the eyes alternate at %.1f Hz (%.1f Hz per eye)\n", repeat,
+           hz / repeat, hz / repeat / 2);
   const double period = 1.0 / hz, start = NowSeconds();
   int eye = 0;
   uint64_t n = 0, errors = 0;
@@ -149,8 +155,8 @@ static int Test(double seconds, double hz) {
       if (left > 0.0015) usleep(useconds_t((left - 0.001) * 1e6));
     }
     if (!em.SetEye(eye)) ++errors;
-    eye ^= 1;
     ++n;
+    if (n % uint64_t(repeat) == 0) eye ^= 1;
     if (NowSeconds() >= nextKeys) {
       nextKeys = NowSeconds() + 0.2;
       int w = 0, wp = 0;
@@ -222,7 +228,7 @@ int main(int argc, char** argv) {
            "  3dvision-tool extract-fw <nvstusb.sys | folder> [-o out.fw]\n"
            "  3dvision-tool status\n"
            "  3dvision-tool upload\n"
-           "  3dvision-tool test [seconds=10] [hz=120]\n"
+           "  3dvision-tool test [seconds=10] [hz=120] [repeat=1]   repeat 2: each eye twice (60 Hz alternation)\n"
            "  3dvision-tool shader-fix [shader dump folder]   which shaders fix_shadows corrects\n");
     return 2;
   }
@@ -231,7 +237,8 @@ int main(int argc, char** argv) {
   if (cmd == "status") return Status();
   if (cmd == "upload") return Upload();
   if (cmd == "shader-fix") return ShaderFix(argc - 2, argv + 2);
-  if (cmd == "test") return Test(argc > 2 ? atof(argv[2]) : 10.0, argc > 3 ? atof(argv[3]) : 120.0);
+  if (cmd == "test")
+    return Test(argc > 2 ? atof(argv[2]) : 10.0, argc > 3 ? atof(argv[3]) : 120.0, argc > 4 ? atoi(argv[4]) : 1);
   fprintf(stderr, "unknown command %s\n", cmd.c_str());
   return 2;
 }

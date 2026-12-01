@@ -48,6 +48,10 @@ struct Config {
   bool depthNearest = false;
   bool stream = true;          // live streaming through gamestreamd (gamecapture): connect when it runs
   bool streamFull = false;     // live streaming: full SBS (each eye at the stream size) instead of half SBS   // depth / hybrid: where several scene stages have depth, the nearest wins (else the latest)      // hybrid: screens without a 3D scene (menus) without stereo shift            // the copy is taken after this draw into the back buffer (0 = automatic)
+  // occlusion queries (light / flare visibility): 0 normal, 1 never "hidden" (each eye sees the
+  // scene from its own side: a light seen by one eye only went on / off per eye, e.g. Serious Sam Fusion)
+  int occlusionVisible = 0;
+  bool traceReadback = false;  // log the image -> buffer copies the game makes (what it reads back)
   bool dumpShaders = false;    // save every shader (SPIR-V) the game creates to ~/.cache/3dvision/shaders/<game>
   int fixShadows = 2;          // screen-space position rebuilds corrected (Unreal shadows): 0 off, 1 on, 2 auto
   bool fixShadowsOn = true;    // runtime switch (Ctrl+Shift+Pause) to compare with / without

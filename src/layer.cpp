@@ -99,7 +99,9 @@ namespace {
   X(CreateComputePipelines) X(DestroyPipeline) X(CreatePipelineLayout)                      \
   X(DestroyPipelineLayout) X(CmdBindPipeline) X(CmdPushConstants) X(CmdDispatch)            \
   X(CmdFillBuffer) X(CmdCopyBufferToImage) X(CmdBeginRenderPass) X(CmdBeginRenderPass2)            \
-  X(CmdSetViewport) X(CmdSetViewportWithCount) X(CmdSetViewportWithCountEXT)
+  X(CmdSetViewport) X(CmdSetViewportWithCount) X(CmdSetViewportWithCountEXT)                 \
+  X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdCopyQueryPoolResults)       \
+  X(CmdCopyImageToBuffer2) X(CmdCopyImageToBuffer2KHR)
 
 struct InstDispatch {
 #define DECL(n) PFN_vk##n n = nullptr;
@@ -265,6 +267,15 @@ struct DeviceData {
   // fix_shadows: viewport width of the scene's G-buffer passes (params[5]: the SvPosition correction
   // turns the stereo shift into pixels with it)
   std::atomic<float> sceneVpW{0.0f};
+  // occlusion queries: the pools, and what the game read (log: how many came back "hidden")
+  std::mutex occLock;
+  std::unordered_set<VkQueryPool> occPools;
+  std::atomic<uint64_t> occReads{0}, occZero{0};
+  uint32_t occLogTick = 0;
+  // trace_readback: images (format, size) and the copies out of them already logged
+  std::mutex trLock;
+  std::unordered_map<VkImage, std::pair<VkFormat, VkExtent3D>> trImgs;
+  std::unordered_map<std::string, uint64_t> trSeen;
   bool unshiftD16 = false;   // fix_shadows: 16-bit depth-only pipelines (Unreal shadow maps) unshifted
   uint32_t lastFixLog[2] = {UINT32_MAX, UINT32_MAX};
 
@@ -513,6 +524,23 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateInstance(const VkInstanceCreateInfo* c
     ci2.ppEnabledExtensionNames = exts.data();
     r = create(&ci2, alloc, pInstance);
   }
+  // shader stereo needs Vulkan 1.1+ (buffer device address): games that ask for 1.0 (Serious Sam
+  // Fusion's Vulkan renderer) get the instance created with 1.2 when the loader has it
+  uint32_t bumped = 0;
+  if (r != VK_SUCCESS && !Cfg().passthrough && Cfg().patchShaders &&
+      (!ci->pApplicationInfo || ci->pApplicationInfo->apiVersion < VK_API_VERSION_1_1)) {
+    // (not asked to the loader: the next layer may not answer global queries; an old loader just
+    // refuses the instance and the game's own request is used)
+    {
+      VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+      if (ci->pApplicationInfo) ai = *ci->pApplicationInfo;
+      ai.apiVersion = VK_API_VERSION_1_2;
+      VkInstanceCreateInfo ci2 = *ci;
+      ci2.pApplicationInfo = &ai;
+      r = create(&ci2, alloc, pInstance);
+      if (r == VK_SUCCESS) bumped = VK_API_VERSION_1_2;
+    }
+  }
   if (r != VK_SUCCESS) r = create(ci, alloc, pInstance);
   if (r != VK_SUCCESS) return r;
 
@@ -521,6 +549,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateInstance(const VkInstanceCreateInfo* c
   id->gipa = gipa;
   if (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion)
     id->apiVersion = ci->pApplicationInfo->apiVersion;
+  if (bumped) {
+    id->apiVersion = bumped;
+    Log(1, "the game asked for Vulkan 1.0: instance created with 1.2 (needed by the stereo shaders)");
+  }
 #define LOAD(n) id->d.n = (PFN_vk##n)gipa(*pInstance, "vk" #n);
   INST_FUNCS(LOAD)
 #undef LOAD
@@ -899,6 +931,14 @@ void NoteSceneViewport(DeviceData* dd, uint32_t n, const VkViewport* v) {
 VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImage(VkDevice device, const VkImageCreateInfo* ci,
                                                 const VkAllocationCallbacks* a, VkImage* img) {
   DeviceData* dd = Dev(device);
+  if (Cfg().traceReadback && !dd->depthMode) {
+    VkResult r = dd->d.CreateImage(device, ci, a, img);
+    if (r == VK_SUCCESS) {
+      std::lock_guard<std::mutex> l(dd->trLock);
+      dd->trImgs[*img] = {ci->format, ci->extent};
+    }
+    return r;
+  }
   bool depth = dd->depthMode && IsDepthFormat(ci->format) && ci->imageType == VK_IMAGE_TYPE_2D &&
                (ci->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
   bool color = dd->depthMode && !depth && ci->imageType == VK_IMAGE_TYPE_2D &&
@@ -1481,9 +1521,46 @@ void NoteTransfer(DeviceData* dd, VkImage src, VkImage dst) {
     ++dd->bbDraws;
   }
 }
+// trace_readback: one log line per kind of copy out of an image (what the game may read back)
+void TraceCopy(DeviceData* dd, const char* what, VkImage src, VkImage dst, VkExtent3D region, VkOffset3D off) {
+  if (!Cfg().traceReadback) return;
+  std::lock_guard<std::mutex> l(dd->trLock);
+  auto s = dd->trImgs.find(src);
+  VkFormat sf = s != dd->trImgs.end() ? s->second.first : VK_FORMAT_UNDEFINED;
+  VkExtent3D se = s != dd->trImgs.end() ? s->second.second : VkExtent3D{0, 0, 0};
+  char key[160];
+  snprintf(key, sizeof key, "%s fmt %d %ux%u region %ux%u", what, int(sf), se.width, se.height, region.width,
+           region.height);
+  uint64_t n = ++dd->trSeen[key];
+  if ((n == 1 || n == 100 || n == 1000) && dd->trSeen.size() < 200) {
+    auto d = dd->trImgs.find(dst);
+    Log(1, "readback trace: %s at (%d,%d) frame %llu, seen %llu times%s", key, off.x, off.y,
+        (unsigned long long)dd->frame, (unsigned long long)n,
+        d != dd->trImgs.end() ? " (to an image)" : "");
+  }
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst,
+                                                     uint32_t n, const VkBufferImageCopy* r) {
+  TlsCb& t = CbState(cb);
+  for (uint32_t i = 0; i < n; ++i) TraceCopy(t.dd, "image->buffer", src, VK_NULL_HANDLE, r[i].imageExtent, r[i].imageOffset);
+  t.dd->d.CmdCopyImageToBuffer(cb, src, sl, dst, n, r);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdCopyImageToBuffer2(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* i) {
+  TlsCb& t = CbState(cb);
+  for (uint32_t k = 0; k < i->regionCount; ++k)
+    TraceCopy(t.dd, "image->buffer", i->srcImage, VK_NULL_HANDLE, i->pRegions[k].imageExtent, i->pRegions[k].imageOffset);
+  (t.dd->d.CmdCopyImageToBuffer2 ? t.dd->d.CmdCopyImageToBuffer2 : t.dd->d.CmdCopyImageToBuffer2KHR)(cb, i);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdCopyImageToBuffer2KHR(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* i) {
+  TlsCb& t = CbState(cb);
+  for (uint32_t k = 0; k < i->regionCount; ++k)
+    TraceCopy(t.dd, "image->buffer", i->srcImage, VK_NULL_HANDLE, i->pRegions[k].imageExtent, i->pRegions[k].imageOffset);
+  (t.dd->d.CmdCopyImageToBuffer2KHR ? t.dd->d.CmdCopyImageToBuffer2KHR : t.dd->d.CmdCopyImageToBuffer2)(cb, i);
+}
 VKAPI_ATTR void VKAPI_CALL hook_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
                                              VkImageLayout dl, uint32_t n, const VkImageCopy* r) {
   TlsCb& t = CbState(cb);
+  for (uint32_t i = 0; i < n; ++i) TraceCopy(t.dd, "image->image", src, dst, r[i].extent, r[i].srcOffset);
   NoteTransfer(t.dd, src, dst);
   t.dd->d.CmdCopyImage(cb, src, sl, dst, dl, n, r);
 }
@@ -1712,6 +1789,76 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdEndRenderingKHR(VkCommandBuffer cb) {
   EndRenderingCommon(t, cb);
   AfterColorPass(t, cb);
 }
+// ------------------------------------------------------------------------------------
+// Occlusion queries. Each eye sees the scene from its own side, so a small test object (a light's
+// centre, a flare) can be visible to one eye and hidden to the other: games that switch lights or
+// flares by occlusion query then light the scene in one eye only. occlusion_queries = visible makes
+// every occlusion query report "visible" (at least 1 sample).
+// ------------------------------------------------------------------------------------
+bool IsOcclusionPool(DeviceData* dd, VkQueryPool p) {
+  std::lock_guard<std::mutex> l(dd->occLock);
+  return dd->occPools.count(p) != 0;
+}
+VKAPI_ATTR VkResult VKAPI_CALL hook_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo* ci,
+                                                    const VkAllocationCallbacks* a, VkQueryPool* p) {
+  DeviceData* dd = Dev(device);
+  VkResult r = dd->d.CreateQueryPool(device, ci, a, p);
+  if (r == VK_SUCCESS && ci->queryType == VK_QUERY_TYPE_OCCLUSION) {
+    std::lock_guard<std::mutex> l(dd->occLock);
+    dd->occPools.insert(*p);
+  }
+  return r;
+}
+VKAPI_ATTR void VKAPI_CALL hook_DestroyQueryPool(VkDevice device, VkQueryPool p, const VkAllocationCallbacks* a) {
+  DeviceData* dd = Dev(device);
+  {
+    std::lock_guard<std::mutex> l(dd->occLock);
+    dd->occPools.erase(p);
+  }
+  dd->d.DestroyQueryPool(device, p, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL hook_GetQueryPoolResults(VkDevice device, VkQueryPool p, uint32_t first, uint32_t count,
+                                                        size_t size, void* data, VkDeviceSize stride,
+                                                        VkQueryResultFlags flags) {
+  DeviceData* dd = Dev(device);
+  VkResult r = dd->d.GetQueryPoolResults(device, p, first, count, size, data, stride, flags);
+  if ((r != VK_SUCCESS && r != VK_NOT_READY) || !data || !IsOcclusionPool(dd, p)) return r;
+  const bool b64 = (flags & VK_QUERY_RESULT_64_BIT) != 0, avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+  const bool force = Cfg().occlusionVisible && Cfg().stereo;
+  for (uint32_t i = 0; i < count; ++i) {
+    char* q = (char*)data + size_t(stride) * i;
+    if (size_t(stride) * i + (b64 ? 8 : 4) * (avail ? 2 : 1) > size) break;
+    uint64_t v = b64 ? *(uint64_t*)q : *(uint32_t*)q;
+    bool ready = r == VK_SUCCESS || (avail && (b64 ? *(uint64_t*)(q + 8) : *(uint32_t*)(q + 4)) != 0);
+    if (!ready) continue;
+    ++dd->occReads;
+    if (v) continue;
+    ++dd->occZero;
+    if (!force) continue;
+    if (b64) *(uint64_t*)q = 1;
+    else *(uint32_t*)q = 1;
+  }
+  return r;
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdCopyQueryPoolResults(VkCommandBuffer cb, VkQueryPool p, uint32_t first, uint32_t count,
+                                                        VkBuffer dst, VkDeviceSize off, VkDeviceSize stride,
+                                                        VkQueryResultFlags flags) {
+  TlsCb& t = CbState(cb);
+  DeviceData* dd = t.dd;
+  dd->d.CmdCopyQueryPoolResults(cb, p, first, count, dst, off, stride, flags);
+  if (!Cfg().occlusionVisible || !Cfg().stereo || !count || !IsOcclusionPool(dd, p)) return;
+  // on the GPU (predication / conditional rendering): every value and availability word becomes 1
+  VkDeviceSize bytes = stride * (count - 1) + ((flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4) *
+                                                  ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
+  if ((off & 3) || (bytes & 3)) return;
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                           0, nullptr);
+  dd->d.CmdFillBuffer(cb, dst, off, bytes, 1u);
+}
+
 // alternate / replay with fix_shadows: only the scene viewport width (no depth-mode work)
 VKAPI_ATTR void VKAPI_CALL hook_CmdBeginRenderingSF(VkCommandBuffer cb, const VkRenderingInfo* ri) {
   TlsCb& t = CbState(cb);
@@ -4082,6 +4229,14 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
           "(Ctrl+Shift+Pause: %s)", a, b, double(dd->sceneVpW.load()), Cfg().fixShadowsOn ? "on" : "off");
     }
   }
+  {  // occlusion queries read by the game, and how many said "hidden"
+    uint64_t n = dd->occReads.exchange(0), z = dd->occZero.exchange(0);
+    if (n && dd->occLogTick++ % 12 == 0) {  // first time, then every minute
+      Log(1, "occlusion queries: %.0f read/s, %.0f%% hidden%s", n / el, 100.0 * double(z) / double(n),
+          Cfg().occlusionVisible ? " (reported visible: occlusion_queries = visible)" :
+          " (lights / flares on in one eye only? try occlusion_queries = visible)");
+    }
+  }
   if (replayStats) {
     uint32_t rf = dd->replayFrames.exchange(0), mf = dd->monoFrames.exchange(0);
     // the game needs GPU results in the middle of its frames: replay cannot work, use alternate
@@ -5133,7 +5288,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueuePresentKHR(VkQueue queue, const VkPrese
   X(DestroyDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(QueueSubmit) X(QueueSubmit2)          \
   X(QueueSubmit2KHR) X(QueueWaitIdle) X(QueueBindSparse) X(DeviceWaitIdle) X(CreateShaderModule) \
   X(DestroyShaderModule) X(CreateGraphicsPipelines) X(CreateSwapchainKHR) X(DestroySwapchainKHR) \
-  X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(QueuePresentKHR)
+  X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(QueuePresentKHR)       \
+  X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdCopyQueryPoolResults)
 #define REPLAY_HOOKS(X) \
   X(WaitForFences) X(WaitSemaphores) X(WaitSemaphoresKHR) X(CreateSemaphore) X(DestroySemaphore) X(BeginCommandBuffer)
 #define DEPTH_HOOKS(X)                                                                            \
@@ -5154,7 +5310,12 @@ PFN_vkVoidFunction DeviceHook(const char* name) {
   }
   if (Cfg().mode == 2 || Cfg().mode == 3) {  // depth / hybrid: finds and copies the scene's depth buffer
     DEPTH_HOOKS(CHECK)
-  } else if (Cfg().fixShadows) {             // the scene viewport width for the SvPosition correction
+  }
+  if (Cfg().traceReadback && Cfg().mode != 2 && Cfg().mode != 3) {
+    CHECK(CreateImage) CHECK(CmdCopyImageToBuffer) CHECK(CmdCopyImageToBuffer2) CHECK(CmdCopyImageToBuffer2KHR)
+    CHECK(CmdCopyImage)
+  }
+  if (Cfg().mode != 2 && Cfg().mode != 3 && Cfg().fixShadows) {  // scene viewport width (SvPosition correction)
 #define CHECK_SF(n) if (!strcmp(name, "vk" #n)) return (PFN_vkVoidFunction)&hook_##n##SF;
     CHECK_SF(CmdBeginRendering) CHECK_SF(CmdBeginRenderingKHR) CHECK_SF(CmdSetViewport)
     CHECK_SF(CmdSetViewportWithCount) CHECK_SF(CmdSetViewportWithCountEXT)

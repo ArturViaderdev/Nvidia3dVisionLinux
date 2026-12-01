@@ -32,8 +32,14 @@
 //     FragCoord.x - k * f * (1 - conv * FragCoord.w) * params[5] / 2      (params[5] = viewport width)
 //
 // Found the same way: (raw FragCoord.x * uniform) summed with (FragCoord.y * uniform) and
-// (FragCoord.z * uniform). Passes that read the depth from a texture are not touched (FragCoord.w
-// would not be the depth of the pixel there).
+// (FragCoord.z * uniform).
+//
+// Third form, the same matrix with the depth read from a texture (Unreal's deferred decals and
+// lights, drawn as volumes or full-screen: mul(float4(SvPosition.xy, SceneDepth, 1), SvPositionToDecal),
+// then / .w). FragCoord.w is not the surface's depth there, but the result's own w is: H.w = 1 / W.
+// The rebuilt H is linear in SvPosition.x, so at the divide  H.c / H.w  the numerator becomes
+//
+//     H.c - k * f * (1 - conv * H.w) * params[5] / 2 * M[0].c      (M[0].c: FragCoord.x's matrix entry)
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -53,7 +59,7 @@ enum : uint32_t {
   OpAccessChain = 65, OpInBoundsAccessChain = 66, OpPtrAccessChain = 67, OpDecorate = 71,
   OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
   OpCompositeInsert = 82, OpConvertUToPtr = 120, OpFSub = 131, OpFMul = 133, OpVectorTimesScalar = 142,
-  OpVectorTimesMatrix = 144, OpMatrixTimesVector = 145, OpDot = 148, OpLabel = 248,
+  OpVectorTimesMatrix = 144, OpMatrixTimesVector = 145, OpDot = 148, OpFDiv = 136, OpLabel = 248,
 };
 enum : uint32_t {
   CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347, AddrLogical = 0, AddrPhysicalStorageBuffer64 = 5348,
@@ -69,6 +75,7 @@ enum : Taint {
   SX = 1, SY = 2, TX = 4, UN = 8, PX = 16, PY = 32, XM = 64, YM = 128,
   SZ = 256,                         // FragCoord.z
   BX = 512, BY = 1024, BZ = 2048,   // FragCoord.x / y / z * uniform (SvPosition rebuild)
+  BT = 4096,                        // depth read from a texture * uniform (SvPosition rebuild, texture depth)
 };
 constexpr Taint kScreenMix = SX | SY | SZ | TX | PX | PY;
 
@@ -96,6 +103,8 @@ struct Cand {
   bool confirmed = false;
   int kind = 0;      // 0: ScreenPos.x * SceneW (texture depth), 1: raw FragCoord.x * matrix (SvPosition)
   uint32_t xid = 0;  // kind 1: the FragCoord.x operand
+  uint32_t uop = 0;  // kind 1: the matrix entry FragCoord.x is multiplied by
+  bool texZ = false; // kind 1 confirmed with the depth from a texture (corrected at the divide)
 };
 
 bool Only(Taint x, Taint bit) { return (x & bit) && !(x & (kScreenMix & ~bit)); }
@@ -197,6 +206,7 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
   std::unordered_map<uint32_t, Val> mem;                     // Function / Private variables
   std::unordered_map<uint32_t, std::vector<uint32_t>> memProv;
   std::vector<Cand> cands;
+  std::unordered_map<uint32_t, uint32_t> divSites;  // OpFDiv id -> candidate (texture-depth rebuild)
 
   auto get = [&](uint32_t id, uint32_t cnt) -> Val {
     Val r;
@@ -232,11 +242,13 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
           Cand c{rid, uint32_t(comp < 0 ? 0 : comp), rvec, 0, -1};
           c.kind = 1;
           c.xid = idx;
+          c.uop = idy;
           cands.push_back(c);
           rprov.push_back(uint32_t(cands.size() - 1));
         }
         if (IsScreenY(x)) r |= BY;
         if (IsScreenZ(x)) r |= BZ;
+        if (IsDepth(x)) r |= BT;
       }
       bool yVec = side ? !bIsVec : bIsVec;  // (only used for the W operand)
       (void)yVec;
@@ -463,11 +475,31 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
       }
     // a matrix applied to the raw (FragCoord.x, y, z): the three terms meet here
     for (uint32_t c = 0; c < cnt; ++c)
-      if ((r.t[c] & BX) && (r.t[c] & BY) && (r.t[c] & BZ)) {
+      if ((r.t[c] & BX) && (r.t[c] & BY) && (r.t[c] & (BZ | BT))) {
+        const bool tex = !(r.t[c] & BZ);
         for (uint32_t k : rprov)
-          if (cands[k].kind == 1) cands[k].confirmed = true;
+          if (cands[k].kind == 1 && !cands[k].confirmed) {
+            cands[k].confirmed = true;
+            cands[k].texZ = tex;
+          }
         break;
       }
+    // texture depth: the perspective divide of that rebuild (numerator and divisor both from it)
+    if (op == OpFDiv && cnt == 1 && wc >= 5) {
+      auto pn = prov.find(w[3]), pd = prov.find(w[4]);
+      if (pn != prov.end() && pd != prov.end()) {
+        int cn = -1;
+        for (uint32_t k : pn->second)
+          if (cands[k].kind == 1 && cands[k].confirmed && cands[k].texZ && !cands[k].vec &&
+              idType.count(cands[k].uop) && idType[cands[k].uop] == idF32)
+            cn = int(k);
+        bool den = false;
+        if (cn >= 0)
+          for (uint32_t k : pd->second)
+            den |= cands[k].kind == 1 && cands[k].confirmed && cands[k].texZ && cands[k].xid == cands[cn].xid;
+        if (cn >= 0 && den) divSites[rid] = uint32_t(cn);
+      }
+    }
     val[rid] = r;
     if (!rprov.empty()) prov[rid] = std::move(rprov);
   }
@@ -479,8 +511,10 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
   for (const Cand& c : cands) {
     if (!c.confirmed) continue;
     if (c.kind == 1) {
-      bSites[c.id] = c.xid;
-      fixedX[c.xid] = 0;
+      if (!c.texZ) {
+        bSites[c.id] = c.xid;
+        fixedX[c.xid] = 0;
+      }
       continue;
     }
     auto rt = idType.find(c.id);
@@ -497,7 +531,7 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
     for (const Cand* o : v) dup |= o->comp == c.comp;
     if (!dup) v.push_back(&c);
   }
-  if (sites.empty() && bSites.empty()) return PatchResult::NoPosition;
+  if (sites.empty() && bSites.empty() && divSites.empty()) return PatchResult::NoPosition;
 
   uint32_t bound = code[3];
   auto fresh = [&]() { return bound++; };
@@ -506,7 +540,7 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
   if (addU64) idU64 = fresh();
   uint32_t idStruct = fresh(), idPtrStruct = fresh(), idPtrFloat = fresh(), idAddr = fresh(), idC0 = fresh(),
            idC1 = fresh(), idC4 = fresh(), idC3 = 0, idC5 = 0, idOne = 0, idHalf = 0;
-  if (!bSites.empty()) {
+  if (!bSites.empty() || !divSites.empty()) {
     idC3 = fresh();
     idC5 = fresh();
     idOne = fresh();
@@ -582,6 +616,36 @@ PatchResult PatchScreenSpace(const uint32_t* code, size_t n, uint64_t paramAddre
       }
       // right after a raw FragCoord.x that such a product uses: its corrected value
       auto fx = fixedX.find(w[2]);
+      // the divide of a texture-depth rebuild: its numerator corrected with the divisor (1 / W)
+      auto dv = divSites.find(w[2]);
+      if (dv != divSites.end() && op == OpFDiv) {
+        const Cand& c = cands[dv->second];
+        uint32_t ptr = fresh(), pk = fresh(), k = fresh(), pc = fresh(), cv = fresh(), pf = fresh(), f = fresh(),
+                 pv = fresh(), vw = fresh(), kf = fresh(), t = fresh(), om = fresh(), d = fresh(), e = fresh(),
+                 e2 = fresh(), m = fresh(), num = fresh();
+        Emit(out, OpConvertUToPtr, {idPtrStruct, ptr, idAddr});
+        Emit(out, OpAccessChain, {idPtrFloat, pk, ptr, idC0});
+        Emit(out, OpLoad, {idF32, k, pk, MemAligned, 4});
+        Emit(out, OpAccessChain, {idPtrFloat, pc, ptr, idC1});
+        Emit(out, OpLoad, {idF32, cv, pc, MemAligned, 4});
+        Emit(out, OpAccessChain, {idPtrFloat, pf, ptr, idC4});
+        Emit(out, OpLoad, {idF32, f, pf, MemAligned, 4});
+        Emit(out, OpAccessChain, {idPtrFloat, pv, ptr, idC5});
+        Emit(out, OpLoad, {idF32, vw, pv, MemAligned, 4});
+        Emit(out, OpFMul, {idF32, kf, k, f});
+        Emit(out, OpFMul, {idF32, t, cv, w[4]});       // conv / W  (H.w = 1 / W)
+        Emit(out, OpFSub, {idF32, om, idOne, t});
+        Emit(out, OpFMul, {idF32, d, kf, om});
+        Emit(out, OpFMul, {idF32, e, d, vw});
+        Emit(out, OpFMul, {idF32, e2, e, idHalf});     // the shift of the pixel, in pixels
+        Emit(out, OpFMul, {idF32, m, e2, c.uop});      // ... through FragCoord.x's matrix entry
+        Emit(out, OpFSub, {idF32, num, w[3], m});
+        size_t at = out.size();
+        out.insert(out.end(), w, w + wc);
+        out[at + 3] = num;
+        ++patchedB;
+        continue;
+      }
       if (fx != fixedX.end()) {
         out.insert(out.end(), w, w + wc);
         const RawX& rx = rawX[w[2]];

@@ -1,0 +1,6 @@
+6f0ba2b5f230a769112cc2b94ace6ab9  src/layer.cpp
+052821b7ed73b9f46d35b781d3694e41  src/config.cpp
+650b28b9165f4e98af55118057c76da5  src/config.h
+0270f63700d2357dd0375b361fe3b63e  README.md
+a83af1aa20226050efd925b717eee3e7  default.conf.example
+b2cbaf2345904bfb45a8840f7c49e0cb  build/lib3dvision_layer32.so
