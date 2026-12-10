@@ -174,6 +174,7 @@ static void StreamHandle(Streamer* s, const char* buf, ssize_t n) {
 }
 
 static void StreamIoLoop(Streamer* s) {
+  RegisterLayerThread();
   uint64_t lastTry = 0;
   while (!s->quit) {
     if (TakeStreamToggle()) {
@@ -215,6 +216,7 @@ static void StreamIoLoop(Streamer* s) {
 
 // waits for each copy on its own thread (never the game's) and tells the daemon
 static void StreamWaitLoop(Streamer* s) {
+  RegisterLayerThread();
   DeviceData* dd = s->dd;
   for (;;) {
     uint32_t i;

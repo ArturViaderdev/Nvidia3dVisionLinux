@@ -26,6 +26,8 @@
 #include "config.h"
 
 namespace stereo3d {
+// (layer.cpp registers the thread as the layer's; the tool has no layer: this weak empty one)
+__attribute__((weak)) void RegisterLayerThread() {}
 
 namespace {
 constexpr int kVendor = 0x0955, kProduct = 0x0007;
@@ -418,6 +420,7 @@ void HandleKeys(int wheel, int wheelPressed, bool button) {
 }
 
 void SyncThread() {
+  RegisterLayerThread();
   Sync& s = g_sync;
   // real-time priority if allowed (rtkit / limits.conf); otherwise just a normal thread
   sched_param sp{};

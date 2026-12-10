@@ -12,21 +12,40 @@ A Vulkan layer that turns Linux games into **real geometric stereoscopic 3D** an
 - Drives the emitter directly through the kernel's usbfs (no libusb, no NVIDIA stereo driver needed). Any GPU vendor works; what matters is a monitor running at 100/110/120 Hz.
 - Built on the same engine as [stereo3d](https://github.com/ArturViaderdev/Stereo3DSBSLinux) (SBS output); this project replaces the SBS composition with a frame-sequential presenter and the 3D Vision synchronisation.
 
-> **Status: experimental.** Everything except the real hardware has been tested (build, layer on a software Vulkan driver, synchronisation model in simulation, firmware extraction). The first runs with your glasses are the real test: follow "First run" below and check the log.
+> **Status:** tested on **Debian** (KDE, X11 session, NVIDIA RTX 3070 Ti) with the real 3D Vision glasses and emitter, in dozens of games. It should work the same on any ordinary Linux distribution (Ubuntu, Mint, Fedora Workstation, Arch, openSUSE...). On **Bazzite** and other immutable systems `install.sh` does not work as is: use `install-bazzite.sh` (see below; **not tested**). **Replay mode now works in almost every game**: see [Modes](#modes).
 
 ## Requirements
 
 - NVIDIA 3D Vision (or 3D Vision 2) glasses and the **USB IR emitter** (USB id `0955:0007`). The RF "3D Vision Pro" kit is not supported.
 - A monitor that runs **1920x1080 at 120 Hz** (100 and 110 Hz also work). 3D Vision / LightBoost monitors give the least ghosting.
 - **X11 session**, game in **fullscreen** (or borderless fullscreen) on that monitor, desktop compositing off while playing (KDE: Alt+Shift+F12). Frame-sequential 3D needs one flip per refresh; a compositor breaks that.
-- `g++` (C++17) to build. Nothing else: Vulkan headers are included and libusb is not needed.
+- `g++` (C++17) to build (optional: binaries are included). Nothing else: Vulkan headers are included and libusb is not needed.
 
 ## Installation
+
+Tested on Debian; the same on other ordinary distributions:
 
 ```sh
 ./install.sh               # layer + launcher + 3dvision-tool, for your user
 sudo ./install-udev.sh     # once: lets your user talk to the emitter (then replug it)
 ```
+
+`install.sh` builds the layer with `g++` if it is installed (otherwise it uses the binaries included in `build/`) and installs it for your user, for both Steam installed from the distribution and Steam Flatpak.
+
+### Bazzite and other immutable systems (not tested)
+
+On Bazzite (and Fedora Silverblue / Kinoite, SteamOS-like systems) the system is read-only and has no compiler, so `install.sh` and `install-udev.sh` do not work as they are. Use the separate installer instead:
+
+```sh
+./install-bazzite.sh            # included binaries, layer for Steam (system and Flatpak), udev rule (asks for sudo)
+./install-bazzite.sh --build    # or build the layer first inside a toolbox / distrobox container
+```
+
+It installs the same files in your home folder, puts the emitter's udev rule in `/etc/udev/rules.d` (writable on these systems) and, with `--build`, compiles inside a Fedora toolbox or distrobox container with `gcc-c++`. Then extract the firmware and set the launch options as described below. **This has not been tested on Bazzite.** Things to keep in mind:
+
+- Use **Desktop Mode**, not Game Mode: gamescope composites every frame and breaks frame-sequential 3D.
+- Frame-sequential 3D needs an **X11 session** without compositing; on a Wayland session it will most likely not work.
+- Set the monitor to 120 Hz in System Settings → Display (`tools/set-120hz.sh` needs X11 / xrandr).
 
 ### The emitter firmware (once)
 
@@ -54,23 +73,27 @@ tools/set-120hz.sh DP-0 120    # or name the output / rate
 
 ## Launch options
 
-Steam → game properties → General → Launch options:
+Steam → game properties → General → Launch options. Put the mode you want in front of the launcher (replay is the recommended one):
 
 ```
-/home/YOUR_USER/.local/bin/3dvision-run %command%
+NV3D_MODE=replay /home/YOUR_USER/.local/bin/3dvision-run %command%
 ```
 
-(`ENABLE_3DVISION=1` plus DXVK's own vsync/limiter off.) Native games: `3dvision-run ./game`.
+For example, with the user `ryzenpc`: `NV3D_MODE=replay /home/ryzenpc/.local/bin/3dvision-run %command%`. Use `NV3D_MODE=alternate` or `NV3D_MODE=hybrid` instead for the other modes (see [Modes](#modes)). Without `NV3D_MODE` the mode comes from the game's profile, or `default.conf` (replay if nothing is set).
+
+The launcher sets `ENABLE_3DVISION=1` and turns DXVK's own vsync / frame limiter off (the monitor sets the pace through the layer). Native games: `NV3D_MODE=replay 3dvision-run ./game`. Lutris: System options → Command prefix: `/home/YOUR_USER/.local/bin/3dvision-run` (and `NV3D_MODE` in the environment variables).
 
 | Case | Add in front |
 |---|---|
-| Games that read back from the GPU every frame (EDF5/EDF6), emulators | `NV3D_MODE=alternate` |
-| Those games when they are capped at 60 fps (30 per eye in alternate) | `NV3D_MODE=hybrid` (or `depth`) |
-| Force replay without automatic fallback | `NV3D_MODE=replay NV3D_AUTO_SWITCH=0` |
+| Recommended for almost every game | `NV3D_MODE=replay` |
+| A game where replay does not work, and it can run at 120 fps | `NV3D_MODE=alternate` |
+| A game where replay does not work, capped at 60 fps | `NV3D_MODE=hybrid` |
 | Sync / ghosting test pattern from the start | `NV3D_TEST_PATTERN=1` |
 | Vulkan 1.0 apps (older native games) | `NV3D_LEGACY=1` |
 
-In-game settings: **1920x1080 fullscreen**, **no TAA/DLSS/FSR2+/frame generation/motion blur** (they blend frames and you see double), FXAA/SMAA are fine.
+The mode can also be saved per game: `mode = replay` (or `alternate`, `hybrid`) in `~/.config/3dvision/<game>.exe.conf`.
+
+In-game settings: **fullscreen**, **no TAA/DLSS/FSR2+/frame generation/motion blur** (they blend frames and you see double), FXAA/SMAA are fine.
 
 ## First run (tuning the glasses)
 
@@ -82,14 +105,36 @@ In-game settings: **1920x1080 fullscreen**, **no TAA/DLSS/FSR2+/frame generation
 
 ## Modes
 
-- **replay** (default): the game renders each frame once; the layer submits the same commands again with the other eye's camera. A game at 60 fps gives **60 fps per eye** with both eyes at the same instant. Twice the GPU work. If the game needs GPU results mid-frame, those frames are 2D and the layer falls back to alternate by itself.
-- **alternate**: one game frame per eye; the game must run at 120 fps for 60 per eye.
-- **depth**: for games that cannot use replay and are capped at 60 fps (alternate would give 30 per eye). The game renders one normal image per frame; the layer copies the scene's depth buffer right after the main pass and rebuilds **both eyes** from the image and the depth (60 fps per eye). It also learns how the game's depth maps to distance from samples stored by the patched shaders, so convergence works in the game's units as in the other modes. Limits: small halos where the background is uncovered next to near objects, and the HUD takes the depth of what is behind it. Needs DXVK / VKD3D-Proton (dynamic rendering); the log says when a game is not supported. Frames that draw no 3D scene (menus, loading screens) are shown in 2D instead of being warped by an old depth buffer. Scenes drawn in several stages that clear the depth (several cameras: EDF, Unity games) are combined pixel by pixel, each with its own projection; a depth buffer that is upside down (Unity) is detected by comparing its edges with the image, and a scene shown with black bars (16:10 or 4:3 in a 16:9 window) is placed between them.
-- **hybrid**: alternate and depth together, for the same games (60 fps cap, no replay). Each game frame is rendered for one eye with the real stereo geometry, as in alternate, and the **other eye is rebuilt from that frame's depth**: 60 fps per eye. Half of the images shown are real, and the background uncovered next to near objects comes from the last real image of that eye (one frame old, seen from the right place) instead of being invented: far fewer halos than depth. Menus and loading screens without a 3D scene are shown exactly as in alternate. HUD separation (depth and hybrid, **experimental, off by default**: `hud_separation = 1` in the game's profile): DXVK / VKD3D games draw the finished scene into their back buffer and the HUD on top; the layer finds that image, copies it right after the scene arrived and rebuilds the eyes from the scene alone, with the HUD, crosshair, markers and menus on the screen plane (the log says `HUD separation: on`). The layer keeps the copies of the last 3 frames and, for each frame, uses the one that matches the image outside the HUD (games that record on several threads, such as EDF 6, present their frames in another order); a frame no copy matches is rebuilt without separation. Translucent HUD panels keep showing the scene through them at its depth. The HUD drawn after the copy is rendered without stereo shift in the real eyes too (games such as EDF 6 draw it with a perspective camera, which put it behind the screen with a different place in each eye), so both eyes see it in the same place. Scene stages: each clear of the scene depth starts a stage with its own projection, and so does going on in another depth image; a pass that goes back to the image of an earlier stage continues that stage (EDF 6 draws a far-away layer in a second depth image, with another camera, in the middle of the main scene). Where several stages have depth, the latest one wins; `depth_layers = nearest` (per game, EDF 6) takes the nearest instead, for far-away layers drawn after the main scene. `flat_menus = 1` (hybrid, per game): screens without a 3D scene (title, menus, loading) are drawn without stereo shift, for games whose 2D menus would otherwise sit far behind the screen (EDF 6). 8-bit and 10-bit back buffers (Unreal games), with or without MSAA. The copy is taken after the first draw into the back buffer (the finished scene); if the copies do not fit the frames, the layer tries after the 2nd, 3rd... draw by itself (log: `now trying the copy after back buffer draw N`), and switches the separation off for a while if none fits. **Ctrl+Shift+Scroll Lock** cycles off → automatic → copy after draw 1, 2 ... 6 → off, for games where the automatic choice is wrong (HUD still double: try the next one); Ctrl+Shift+F9 saves it in the profile (`hud_separation`, `hud_split`). Effects that do not write depth (lasers, smoke, some particles) can still be misplaced in the rebuilt eye. Same requirements as depth.
+| Mode | Per eye | Image quality | Use it for |
+|---|---|---|---|
+| **replay** (best) | the game's fps (60 → **60 per eye**) | both eyes real, same instant | almost every game: the first choice |
+| **alternate** | **half** the game's fps (120 → 60, 60 → 30) | both eyes real, one frame apart | games where replay does not work; fine if the game can run at 120 fps |
+| **hybrid** | the game's fps | one eye real, the other rebuilt from depth: **some glitches** | third option: games where replay does not work and that are capped at 60 fps |
+| depth | the game's fps | both eyes rebuilt from one image and its depth | like hybrid, with more halos (hybrid is usually better) |
 
-Replay starts after a **warm-up** of `replay_warmup` seconds (default 8) in alternate: intros, shader compilation and loading screens that would hang in replay get going first (`NV3D_REPLAY_WARMUP=0` disables it).
+- **replay** — the best mode, and it now works in **almost every game**. The game renders each frame once for the left eye; the layer then submits the same GPU commands again with the right eye's camera. A game at 60 fps gives **60 fps per eye** with both eyes showing the same instant, so it looks as smooth as the game in 2D. It costs twice the GPU work of the game, so in heavy games lower some graphics settings if the frame rate drops. A few frames cannot be replayed (the game needed a GPU result in the middle of the frame); those few are shown as an alternate pair (no 2D, no freeze), and the log says why. Games that read back from the GPU constantly can still stutter in heavy scenes (EDF 6 with dozens of enemies in view): use alternate or hybrid for those.
+- **alternate** — works with every game: one game frame for the left eye, the next for the right. Both eyes are real renders, but each eye gets only **half the game's frame rate**: the game must run at 120 fps for 60 per eye, and a game capped at 60 fps gives 30 per eye. Use it when replay does not work and the game can reach 120 fps.
+- **hybrid** — the third option, for games where replay does not work and that are capped at 60 fps (alternate would give 30 per eye). Each game frame is rendered for one eye with the real stereo geometry, and the other eye is rebuilt from that frame's depth: 60 per eye. It has **some glitches**: small halos next to near objects, effects without depth (smoke, lasers, some particles) misplaced in the rebuilt eye, and the HUD may need `hud_separation`. Needs DXVK / VKD3D-Proton (the log says when a game is not supported).
+- **depth** — both eyes rebuilt from one image and its depth; hybrid is usually better.
 
-Either way the display always gets left, right, left, right… at the monitor's refresh. If the game is slower, the last stereo pair is repeated: the eye order never breaks, you only see a lower frame rate.
+Whatever the mode, the monitor always gets left, right, left, right… at its refresh rate. If the game is slower, the last stereo pair is repeated: the eye order never breaks, you only see a lower frame rate.
+
+### Replay in detail
+
+- **Warm-up**: replay starts after `replay_warmup` seconds (default 8) in alternate, so intros, shader compilation and loading screens that would hang in replay get going first (`NV3D_REPLAY_WARMUP=0` disables it).
+- **Frames that cannot be replayed** (`replay_2d_frames`): by default (`alternate`) such a frame gives the left eye only, and the next frame is drawn with the right eye's camera and completes that pair, as alternate would; the frame after that is replayed again (`N as alternate L/R` in the log). The picture never goes 2D and never freezes. `skip` skips such frames instead (the last 3D pair stays on screen; it can freeze where most frames fail), `hold_eye` keeps the last pair's right eye (one frame old), `2d` shows them flat. `auto_switch = 1` in a profile switches the game to alternate for good when replay keeps failing (off by default).
+- **Log**: every 5 seconds the log says how many frames were replayed, why the others were not (`replay: frames not replayed ... because`), how many submissions the frames had and how often the game was seen blocked (`game blocked: N seen idle, N after 1.5 frames, N times busy`).
+- **Detecting a blocked game**: a frame counts as not replayable only when the game stops presenting and submitting and its threads are idle (or after 1.5 frames): a game busy computing for a few ms is left alone. While the GPU replays the previous frame, each held submission is released right after its commands have been replayed, so DXVK retires its command lists one by one, as without the layer.
+- **Occlusion queries**: the second eye's replay runs the frame's queries again, so for a while they read as not ready. The layer copies the first eye's results after its frame and answers those polls from the copy (`replay_query_cache`); a poll of a query already on the GPU waits for it right there (`replay_query_wait_ms`, 8 by default) instead of answering "not ready", and a poll of a query not on the GPU yet sleeps 0.5 ms first (`replay_query_throttle_ms`): games that spin on them (EDF 6, ~200000 polls a second) otherwise made DXVK flush a new submission on almost every poll. `replay_pending_queries = visible` (experimental) answers such polls as visible at once.
+- **`replay_skip_shadows = 1`** (per game, experimental, needs VK_EXT_conditional_rendering): shadow maps are the same for both eyes, so the second eye skips their passes (depth-only passes whose image does not have the game's aspect ratio) and samples the first eye's maps: less GPU work. A map drawn more than once per frame or written outside a pass is drawn in both eyes (the log names it). If shadows look wrong in one eye, turn it off.
+- Effects that advance each time they are drawn may differ slightly between the eyes.
+
+### Depth and hybrid in detail
+
+- **depth**: the layer copies the scene's depth buffer right after the main pass and rebuilds both eyes from the image and the depth. It learns how the game's depth maps to distance from samples stored by the patched shaders, so convergence works in the game's units as in the other modes. Frames that draw no 3D scene (menus, loading screens) are shown in 2D instead of being warped by an old depth buffer. Scenes drawn in several stages that clear the depth (several cameras: EDF, Unity games) are combined pixel by pixel, each with its own projection; a depth buffer that is upside down (Unity) is detected by comparing its edges with the image, and a scene shown with black bars (16:10 or 4:3 in a 16:9 window) is placed between them.
+- **hybrid**: half of the images shown are real, and the background uncovered next to near objects comes from the last real image of that eye (one frame old, seen from the right place) instead of being invented: far fewer halos than depth. Menus and loading screens without a 3D scene are shown exactly as in alternate. `flat_menus = 1` (per game): screens without a 3D scene are drawn without stereo shift, for games whose 2D menus would otherwise sit far behind the screen (EDF 6).
+- **Scene stages**: each clear of the scene depth starts a stage with its own projection, and so does going on in another depth image; a pass that goes back to the image of an earlier stage continues that stage. Where several stages have depth, the latest one wins; `depth_layers = nearest` (per game, EDF 6) takes the nearest instead.
+- **HUD separation** (depth and hybrid, **experimental, off by default**: `hud_separation = 1` in the game's profile): DXVK / VKD3D games draw the finished scene into their back buffer and the HUD on top; the layer copies that image right after the scene arrived and rebuilds the eyes from the scene alone, with the HUD, crosshair, markers and menus on the screen plane (log: `HUD separation: on`). It keeps the copies of the last 3 frames and uses the one that matches each frame (games that record on several threads, such as EDF 6, present frames in another order); the HUD drawn after the copy is rendered without stereo shift in the real eyes too. It handles 8-bit and 10-bit back buffers (Unreal games), with or without MSAA, and games that draw into two or three back buffers in turn (MotorStorm on RPCS3; log: `the game draws into several back buffers in turn`). The copy is taken after the first draw into the back buffer; if the copies do not fit, the layer tries after the 2nd, 3rd... draw by itself (log: `now trying the copy after back buffer draw N`). **Ctrl+Shift+Scroll Lock** cycles off → automatic → copy after draw 1, 2 ... 6 → off; Ctrl+Shift+F9 saves it in the profile (`hud_separation`, `hud_split`).
 
 ## In-game hotkeys (Ctrl + Shift + …)
 
@@ -154,7 +199,7 @@ In Unreal Engine games the shadows (and other effects) are computed afterwards, 
 
 - **Screen-space rebuilds**: when the game creates a fragment or compute shader, the layer looks for the rebuild pattern (`ScreenPos.x × SceneDepth` then multiplied by a matrix together with the y term) and changes it to `ScreenPos.x × SceneDepth − k · (SceneDepth − convergence)`, undoing the shift of that eye. It is done before the driver compiles the shader, so there is no wrong frame and no cost while playing. The pattern is very specific (5 shaders of 457 in EDF World Brothers 2: its shadow projections), so it is active in every game.
 - **Material position rebuilds**: Unreal's materials (base pass, forward / translucent) also rebuild their world position from the pixel, `mul(float4(SvPosition.xyz, 1), SVPositionToTranslatedWorld)`. Shifted, that position lands beside the surface; inside an object the volumetric lightmap (sky / indirect light) is black, so faces in shadow went black in one eye. The layer replaces `SvPosition.x` there by `SvPosition.x − k · (1 − convergence / W) · viewport width / 2` (W from `SvPosition.w`; the viewport width is that of the G-buffer pass, logged as `scene viewport`). Deferred decals and lights do the same with the depth read from a texture (`mul(float4(SvPosition.xy, SceneDepth, 1), SvPositionToDecal)`): there the correction is applied at the divide by the result's w, which is 1 / W (a blood decal on a wall showed in one eye only in Warhammer 40,000: Boltgun 2).
-- **Shadow maps**: Unreal draws them in 16-bit depth and the scene's depth pre-pass in 32-bit, so 16-bit depth-only pipelines are left unshifted. Only in Unreal games (`*-Shipping.exe`) or with `fix_shadows = 1`.
+- **Shadow maps**: Unreal draws them in 16-bit depth and the scene's depth pre-pass in 32-bit, so 16-bit depth-only pipelines are left unshifted. Only in Unreal games (`*-Shipping.exe`) or with `fix_shadows = 1`. Pipelines are recognised both with dynamic rendering (DXVK, VKD3D-Proton) and with classic render passes (native Vulkan games: the layer records what each subpass draws into). For games whose shadow maps are not 16-bit, `shift_shadows = 0` leaves every depth-only pipeline unshifted (a game with a depth pre-pass would then lose its depth match: try it per game).
 - **Ctrl+Shift+Pause** turns the corrections on/off in game to compare. The log says how many shaders were corrected (`fix_shadows: N shaders corrected...`). `fix_shadows = 0` disables everything.
 
 ## Lights on in one eye only (`occlusion_queries`)
@@ -177,9 +222,10 @@ Tools to look into other games:
 ## Known limitations
 
 - OpenGL-only games: no. Mesh-shader geometry stays flat.
-- Wayland: not tested (X11 recommended).
+- Wayland and gamescope (Steam Game Mode, Bazzite's Game Mode): they composite every frame, which breaks frame-sequential 3D. Use an X11 session.
+- Tested on Debian only; Bazzite / immutable systems are not tested (`install-bazzite.sh`).
 - Ghosting depends on the monitor; non-LightBoost panels show more.
-- Replay: effects that advance each time they are drawn may differ between eyes.
+- Replay: effects that advance each time they are drawn may differ between eyes; games that read back from the GPU constantly can stutter in heavy scenes (use alternate or hybrid).
 
 ## Layout
 
@@ -196,7 +242,8 @@ tools/3dvision-recorder  host side of the video recording (ffmpeg)
 tools/3dvision-shader-scan  finds screen-space position rebuilds in dumped shaders (Unreal shadows)
 tools/3dvision-run     launcher;  tools/set-120hz.sh  monitor mode
 udev/                  udev rule (install-udev.sh)
-tests/                 Vulkan test app (APP_DEPTH=1: 3D scene with depth, APP_MOVE=1, APP_STAGES=1/2: far/near cameras (2: the far one only every other second), APP_UNITY=1: upside-down 16:10 scene with bars, APP_DXVK=1/2/3: back buffer + HUD like DXVK (2: MSAA resolved in the pass, 3: MSAA drawn from secondary command buffers, as EDF 6), APP_BB10=1: 10-bit back buffer, APP_PANEL=1: translucent HUD panel, APP_PRE=1: first back buffer draw is not the scene, APP_STAGES=3: main scene, a layer with another camera in a second depth image, main scene again (like EDF 6), APP_MENU_AT=N), sync simulation
+install.sh / install-bazzite.sh  installers (ordinary distributions / Bazzite and immutable systems, untested)
+tests/                 Vulkan test app (APP_DEPTH=1: 3D scene with depth, APP_MOVE=1, APP_STAGES=1/2: far/near cameras (2: the far one only every other second), APP_UNITY=1: upside-down 16:10 scene with bars, APP_DXVK=1/2/3: back buffer + HUD like DXVK (2: MSAA resolved in the pass, 3: MSAA drawn from secondary command buffers, as EDF 6), APP_BB10=1: 10-bit back buffer, APP_BB2=1: two back buffers in turn, APP_SHADOW=1: depth-only shadow-map pass, read back every 100 frames, APP_OCC=1/2: occlusion queries polled after each present (2: this frame's), APP_TL=1: DXVK-like timeline semaphore with 4 submissions per frame and a thread that waits for each value, APP_PANEL=1: translucent HUD panel, APP_PRE=1: first back buffer draw is not the scene, APP_STAGES=3: main scene, a layer with another camera in a second depth image, main scene again (like EDF 6), APP_MENU_AT=N), sync simulation
 ```
 
 License note: the emitter firmware belongs to NVIDIA and is never included; you extract it from your own copy of the driver.
@@ -217,21 +264,40 @@ Capa Vulkan que convierte los juegos de Linux en **3D estereoscópico geométric
 - Controla el emisor directamente con usbfs del kernel (sin libusb ni driver estéreo de NVIDIA). Vale cualquier marca de GPU; lo importante es un monitor a 100/110/120 Hz.
 - Usa el mismo motor que [stereo3d](https://github.com/ArturViaderdev/Stereo3DSBSLinux) (salida SBS); aquí la composición SBS se sustituye por un presentador secuencial y la sincronización 3D Vision.
 
-> **Estado: experimental.** Todo salvo el hardware real está probado (compilación, la capa sobre un driver Vulkan por software, el modelo de sincronización en simulación y la extracción del firmware). La prueba de verdad son las primeras partidas con tus gafas: sigue "Primera prueba" y mira el registro.
+> **Estado:** probado en **Debian** (KDE, sesión X11, NVIDIA RTX 3070 Ti) con las gafas y el emisor 3D Vision reales, en decenas de juegos. Debería funcionar igual en cualquier distribución Linux normal (Ubuntu, Mint, Fedora Workstation, Arch, openSUSE...). En **Bazzite** y otros sistemas inmutables `install.sh` no funciona tal cual: usa `install-bazzite.sh` (ver más abajo; **sin probar**). **El modo replay ahora funciona en casi todos los juegos**: ver [Modos](#modos).
 
 ## Requisitos
 
 - Gafas NVIDIA 3D Vision (o 3D Vision 2) y el **emisor USB de infrarrojos** (id USB `0955:0007`). El kit por radio "3D Vision Pro" no es compatible.
 - Un monitor que funcione a **1920x1080 a 120 Hz** (100 y 110 Hz también valen). Los monitores 3D Vision / LightBoost dan menos fantasma.
 - **Sesión X11**, juego a **pantalla completa** (o ventana sin bordes a pantalla completa) en ese monitor y composición del escritorio desactivada mientras juegas (KDE: Alt+Shift+F12). El 3D secuencial necesita un cambio de imagen por refresco; un compositor lo rompe.
-- `g++` (C++17) para compilar. Nada más: las cabeceras de Vulkan van incluidas y no hace falta libusb.
+- `g++` (C++17) para compilar (opcional: hay binarios incluidos). Nada más: las cabeceras de Vulkan van incluidas y no hace falta libusb.
 
 ## Instalación
+
+Probado en Debian; igual en otras distribuciones normales:
 
 ```sh
 ./install.sh               # capa + lanzador + 3dvision-tool, para tu usuario
 sudo ./install-udev.sh     # una vez: permite a tu usuario usar el emisor (luego desenchúfalo y enchúfalo)
 ```
+
+`install.sh` compila la capa con `g++` si está instalado (si no, usa los binarios incluidos en `build/`) y la instala para tu usuario, tanto para el Steam de la distribución como para Steam Flatpak.
+
+### Bazzite y otros sistemas inmutables (sin probar)
+
+En Bazzite (y Fedora Silverblue / Kinoite, sistemas tipo SteamOS) el sistema es de solo lectura y no tiene compilador, así que `install.sh` e `install-udev.sh` no funcionan tal cual. Usa el instalador aparte:
+
+```sh
+./install-bazzite.sh            # binarios incluidos, capa para Steam (del sistema y Flatpak), regla udev (pide sudo)
+./install-bazzite.sh --build    # o compila antes la capa dentro de un contenedor toolbox / distrobox
+```
+
+Instala los mismos archivos en tu carpeta personal, pone la regla udev del emisor en `/etc/udev/rules.d` (escribible en estos sistemas) y, con `--build`, compila dentro de un contenedor toolbox o distrobox de Fedora con `gcc-c++`. Después extrae el firmware y pon las opciones de lanzamiento como se explica más abajo. **No está probado en Bazzite.** Ten en cuenta:
+
+- Usa el **Modo Escritorio**, no el Modo Juego: gamescope compone cada fotograma y rompe el 3D secuencial.
+- El 3D secuencial necesita una **sesión X11** sin composición; en una sesión Wayland lo más probable es que no funcione.
+- Pon el monitor a 120 Hz en Preferencias del sistema → Pantalla (`tools/set-120hz.sh` necesita X11 / xrandr).
 
 ### El firmware del emisor (una vez)
 
@@ -259,23 +325,27 @@ tools/set-120hz.sh DP-0 120    # o indica la salida / frecuencia
 
 ## Parámetros de lanzamiento
 
-Steam → propiedades del juego → General → Opciones de lanzamiento:
+Steam → propiedades del juego → General → Opciones de lanzamiento. Pon delante del lanzador el modo que quieras (replay es el recomendado):
 
 ```
-/home/TU_USUARIO/.local/bin/3dvision-run %command%
+NV3D_MODE=replay /home/TU_USUARIO/.local/bin/3dvision-run %command%
 ```
 
-(`ENABLE_3DVISION=1` y el vsync/limitador propios de DXVK desactivados). Juegos nativos: `3dvision-run ./juego`.
+Por ejemplo, con el usuario `ryzenpc`: `NV3D_MODE=replay /home/ryzenpc/.local/bin/3dvision-run %command%`. Para los otros modos usa `NV3D_MODE=alternate` o `NV3D_MODE=hybrid` (ver [Modos](#modos)). Sin `NV3D_MODE`, el modo sale del perfil del juego o de `default.conf` (replay si no hay nada).
+
+El lanzador pone `ENABLE_3DVISION=1` y desactiva el vsync / limitador propios de DXVK (el ritmo lo marca el monitor a través de la capa). Juegos nativos: `NV3D_MODE=replay 3dvision-run ./juego`. Lutris: Opciones del sistema → Prefijo del comando: `/home/TU_USUARIO/.local/bin/3dvision-run` (y `NV3D_MODE` en las variables de entorno).
 
 | Caso | Añadir delante |
 |---|---|
-| Juegos que leen de la GPU en cada fotograma (EDF5/EDF6), emuladores | `NV3D_MODE=alternate` |
-| Esos juegos cuando están limitados a 60 fps (30 por ojo en alternate) | `NV3D_MODE=hybrid` (o `depth`) |
-| Forzar replay sin cambio automático | `NV3D_MODE=replay NV3D_AUTO_SWITCH=0` |
+| Recomendado para casi todos los juegos | `NV3D_MODE=replay` |
+| Un juego en el que replay no funciona y que puede ir a 120 fps | `NV3D_MODE=alternate` |
+| Un juego en el que replay no funciona, limitado a 60 fps | `NV3D_MODE=hybrid` |
 | Patrón de prueba de sincronización / fantasma desde el inicio | `NV3D_TEST_PATTERN=1` |
 | Apps Vulkan 1.0 (juegos nativos antiguos) | `NV3D_LEGACY=1` |
 
-Ajustes del juego: **1920x1080 pantalla completa**, **sin TAA/DLSS/FSR2+/generación de fotogramas/desenfoque de movimiento** (mezclan fotogramas y se ve doble); FXAA/SMAA sí.
+El modo también se puede guardar por juego: `mode = replay` (o `alternate`, `hybrid`) en `~/.config/3dvision/<juego>.exe.conf`.
+
+Ajustes del juego: **pantalla completa**, **sin TAA/DLSS/FSR2+/generación de fotogramas/desenfoque de movimiento** (mezclan fotogramas y se ve doble); FXAA/SMAA sí.
 
 ## Primera prueba (ajustar las gafas)
 
@@ -287,14 +357,36 @@ Ajustes del juego: **1920x1080 pantalla completa**, **sin TAA/DLSS/FSR2+/generac
 
 ## Modos
 
-- **replay** (por defecto): el juego dibuja cada fotograma una vez y la capa vuelve a enviar los mismos comandos con la cámara del otro ojo. Un juego a 60 fps da **60 fps por ojo** y los dos ojos ven el mismo instante. Doble trabajo para la GPU. Si el juego necesita resultados de la GPU a mitad de fotograma, esos fotogramas salen en 2D y la capa pasa sola a alternate.
-- **alternate**: un fotograma del juego por ojo; el juego necesita 120 fps para 60 por ojo.
-- **depth**: para juegos que no pueden usar replay y están limitados a 60 fps (en alternate darían 30 por ojo). El juego dibuja una imagen normal por fotograma; la capa copia el búfer de profundidad de la escena justo después del pase principal y reconstruye **los dos ojos** a partir de la imagen y la profundidad (60 fps por ojo). Aprende cómo se traduce la profundidad del juego a distancia con muestras que guardan los shaders parcheados, así que la convergencia va en las mismas unidades que en los otros modos. Límites: pequeños halos donde se destapa el fondo junto a objetos cercanos, y el HUD toma la profundidad de lo que tiene detrás. Necesita DXVK / VKD3D-Proton (dynamic rendering); el log avisa si un juego no es compatible. Los fotogramas sin escena 3D (menús, pantallas de carga) se ven en 2D en vez de deformarse con una profundidad antigua. Las escenas dibujadas en varias tandas que borran la profundidad (varias cámaras: EDF, juegos de Unity) se combinan píxel a píxel, cada una con su proyección; una profundidad boca abajo (Unity) se detecta comparando sus bordes con la imagen, y una escena mostrada con bandas negras (16:10 o 4:3 en una ventana 16:9) se coloca entre ellas.
-- **hybrid**: alternate y depth a la vez, para los mismos juegos (limitados a 60 fps, sin replay). Cada fotograma del juego se dibuja para un ojo con la geometría estéreo real, como en alternate, y el **otro ojo se reconstruye con la profundidad de ese fotograma**: 60 fps por ojo. La mitad de las imágenes que ves son reales, y el fondo que se destapa junto a objetos cercanos sale de la última imagen real de ese ojo (de hace un fotograma y vista desde el sitio correcto) en vez de inventarse: muchos menos halos que en depth. Los menús y pantallas de carga sin escena 3D se ven exactamente como en alternate. Separación del HUD (depth e hybrid, **experimental, desactivada por defecto**: `hud_separation = 1` en el perfil del juego): los juegos con DXVK / VKD3D dibujan la escena terminada en su back buffer y el HUD encima; la capa encuentra esa imagen, la copia justo después de que llegue la escena y reconstruye los ojos solo con la escena, con el HUD, la mira, los marcadores y los menús en el plano de la pantalla (el registro dice `HUD separation: on`). La capa guarda las copias de los 3 últimos fotogramas y en cada fotograma usa la que coincide con la imagen fuera del HUD (los juegos que graban en varios hilos, como EDF 6, presentan sus fotogramas en otro orden); un fotograma sin copia que coincida se reconstruye sin separación. Los paneles translúcidos del HUD siguen dejando ver la escena a su profundidad. El HUD dibujado tras la copia se dibuja sin desplazamiento estéreo también en los ojos reales (juegos como EDF 6 lo dibujan con una cámara en perspectiva, que lo ponía detrás de la pantalla y en un sitio distinto en cada ojo), así que los dos ojos lo ven en el mismo sitio. Etapas de la escena: cada vez que se borra la profundidad de la escena empieza una etapa con su propia proyección, y también al seguir en otra imagen de profundidad; un pase que vuelve a la imagen de una etapa anterior continúa esa etapa (EDF 6 dibuja una capa lejana en una segunda imagen de profundidad, con otra cámara, en mitad de la escena principal). Donde varias etapas tienen profundidad gana la última; `depth_layers = nearest` (por juego, EDF 6) toma la más cercana, para capas lejanas dibujadas después de la escena principal. `flat_menus = 1` (hybrid, por juego): las pantallas sin escena 3D (título, menús, cargas) se dibujan sin desplazamiento estéreo, para juegos cuyos menús 2D quedarían muy por detrás de la pantalla (EDF 6). Back buffers de 8 y de 10 bits (juegos de Unreal), con o sin MSAA. La copia se toma tras el primer dibujo en el back buffer (la escena terminada); si las copias no encajan con los fotogramas, la capa prueba sola tras el 2º, 3º... dibujo (registro: `now trying the copy after back buffer draw N`), y desactiva la separación un rato si ninguno encaja. **Ctrl+Shift+Bloq Despl** pasa por desactivada → automática → copia tras el dibujo 1, 2 ... 6 → desactivada, para los juegos en que la elección automática falle (el HUD sigue doble: prueba el siguiente); Ctrl+Shift+F9 lo guarda en el perfil (`hud_separation`, `hud_split`). Los efectos que no escriben profundidad (láseres, humo, algunas partículas) pueden seguir mal colocados en el ojo reconstruido. Mismos requisitos que depth.
+| Modo | Por ojo | Imagen | Para qué |
+|---|---|---|---|
+| **replay** (el mejor) | los fps del juego (60 → **60 por ojo**) | los dos ojos reales, mismo instante | casi todos los juegos: la primera opción |
+| **alternate** | **la mitad** de los fps del juego (120 → 60, 60 → 30) | los dos ojos reales, con un fotograma de diferencia | juegos en los que replay no funciona; bien si el juego llega a 120 fps |
+| **hybrid** | los fps del juego | un ojo real y el otro reconstruido con la profundidad: **algunos fallos** | tercera opción: juegos en los que replay no funciona y limitados a 60 fps |
+| depth | los fps del juego | los dos ojos reconstruidos de una imagen y su profundidad | como hybrid, con más halos (hybrid suele ser mejor) |
 
-El modo replay empieza tras un **calentamiento** de `replay_warmup` segundos (8 por defecto) en alternate: las intros, la compilación de shaders y las pantallas de carga que se colgarían en replay arrancan primero (`NV3D_REPLAY_WARMUP=0` lo desactiva).
+- **replay** — el mejor modo, y ahora funciona en **casi todos los juegos**. El juego dibuja cada fotograma una vez para el ojo izquierdo y la capa vuelve a enviar los mismos comandos a la GPU con la cámara del ojo derecho. Un juego a 60 fps da **60 fps por ojo** y los dos ojos ven el mismo instante, así que va tan fluido como el juego en 2D. Cuesta el doble de trabajo de GPU que el juego, así que en juegos pesados baja algún ajuste gráfico si bajan los fps. Unos pocos fotogramas no se pueden repetir (el juego necesitaba un resultado de la GPU a mitad de fotograma); esos se muestran como un par en alternate (ni 2D ni congelado) y el registro dice por qué. Los juegos que leen de la GPU constantemente pueden dar tirones en escenas pesadas (EDF 6 con decenas de enemigos a la vista): para esos, alternate o hybrid.
+- **alternate** — funciona con todos los juegos: un fotograma del juego para el ojo izquierdo y el siguiente para el derecho. Los dos ojos son renders reales, pero cada ojo recibe solo **la mitad de los fps del juego**: el juego tiene que ir a 120 fps para dar 60 por ojo, y un juego limitado a 60 fps da 30 por ojo. Úsalo cuando replay no funcione y el juego llegue a 120 fps.
+- **hybrid** — la tercera opción, para juegos en los que replay no funciona y que están limitados a 60 fps (en alternate darían 30 por ojo). Cada fotograma del juego se dibuja para un ojo con la geometría estéreo real, y el otro ojo se reconstruye con la profundidad de ese fotograma: 60 por ojo. Tiene **algunos fallos**: pequeños halos junto a objetos cercanos, efectos sin profundidad (humo, láseres, algunas partículas) mal colocados en el ojo reconstruido, y el HUD puede necesitar `hud_separation`. Necesita DXVK / VKD3D-Proton (el registro avisa si un juego no es compatible).
+- **depth** — los dos ojos reconstruidos de una imagen y su profundidad; hybrid suele ser mejor.
 
-En los dos casos la pantalla recibe siempre izquierdo, derecho, izquierdo, derecho… al ritmo del monitor. Si el juego va más lento se repite el último par: el orden de los ojos nunca se rompe, solo ves menos fps.
+Sea cual sea el modo, el monitor recibe siempre izquierdo, derecho, izquierdo, derecho… a su frecuencia. Si el juego va más lento se repite el último par: el orden de los ojos nunca se rompe, solo ves menos fps.
+
+### Replay en detalle
+
+- **Calentamiento**: replay empieza tras `replay_warmup` segundos (8 por defecto) en alternate, para que las intros, la compilación de shaders y las pantallas de carga que se colgarían en replay arranquen primero (`NV3D_REPLAY_WARMUP=0` lo desactiva).
+- **Fotogramas que no se pueden repetir** (`replay_2d_frames`): por defecto (`alternate`) ese fotograma da solo el ojo izquierdo, y el siguiente se dibuja con la cámara del ojo derecho y completa ese par, como en alternate; el de después vuelve a repetirse (`N as alternate L/R` en el registro). La imagen nunca pasa a 2D ni se congela. `skip` omite esos fotogramas en su lugar (sigue en pantalla el último par 3D; puede congelarse donde fallan casi todos), `hold_eye` conserva el ojo derecho del último par (de un fotograma antes) y `2d` los muestra planos. `auto_switch = 1` en un perfil pasa el juego a alternate para siempre cuando replay falla mucho (desactivado por defecto).
+- **Registro**: cada 5 segundos dice cuántos fotogramas se repitieron, por qué no los demás (`replay: frames not replayed ... because`), cuántos envíos tenían los fotogramas y cuántas veces se vio el juego bloqueado (`game blocked: N seen idle, N after 1.5 frames, N times busy`).
+- **Detectar un juego bloqueado**: un fotograma cuenta como no repetible solo si el juego deja de presentar y de enviar y sus hilos están parados (o tras 1,5 fotogramas): un juego ocupado calculando unos ms se deja en paz. Mientras la GPU repite el fotograma anterior, cada envío retenido se suelta justo después de repetir sus comandos, así DXVK retira sus listas de comandos una a una, como sin la capa.
+- **Consultas de oclusión**: la repetición del segundo ojo vuelve a ejecutar las consultas del fotograma, así que durante un rato salen como no listas. La capa copia los resultados del primer ojo tras su fotograma y responde con la copia (`replay_query_cache`); una petición de una consulta que ya está en la GPU la espera allí mismo (`replay_query_wait_ms`, 8 por defecto) en vez de contestar "no lista", y una petición de una consulta que aún no está en la GPU espera antes 0,5 ms (`replay_query_throttle_ms`): los juegos que las piden sin parar (EDF 6, unas 200000 veces por segundo) hacían si no que DXVK mandara un envío nuevo casi en cada petición. `replay_pending_queries = visible` (experimental) las contesta como visibles al momento.
+- **`replay_skip_shadows = 1`** (por juego, experimental, necesita VK_EXT_conditional_rendering): los mapas de sombras son iguales para los dos ojos, así que el segundo ojo se salta sus pasadas (pasadas solo de profundidad cuya imagen no tiene la proporción del juego) y usa los mapas del primer ojo: menos trabajo de GPU. Un mapa que se dibuja más de una vez por fotograma o que se escribe fuera de una pasada se dibuja en los dos ojos (el registro lo dice). Si las sombras se ven mal en un ojo, desactívalo.
+- Los efectos que avanzan cada vez que se dibujan pueden diferir un poco entre los ojos.
+
+### Depth e hybrid en detalle
+
+- **depth**: la capa copia el búfer de profundidad de la escena justo después del pase principal y reconstruye los dos ojos a partir de la imagen y la profundidad. Aprende cómo se traduce la profundidad del juego a distancia con muestras que guardan los shaders parcheados, así que la convergencia va en las mismas unidades que en los otros modos. Los fotogramas sin escena 3D (menús, pantallas de carga) se ven en 2D en vez de deformarse con una profundidad antigua. Las escenas dibujadas en varias tandas que borran la profundidad (varias cámaras: EDF, juegos de Unity) se combinan píxel a píxel, cada una con su proyección; una profundidad boca abajo (Unity) se detecta comparando sus bordes con la imagen, y una escena con bandas negras (16:10 o 4:3 en una ventana 16:9) se coloca entre ellas.
+- **hybrid**: la mitad de las imágenes que ves son reales, y el fondo que se destapa junto a objetos cercanos sale de la última imagen real de ese ojo (de hace un fotograma y vista desde el sitio correcto) en vez de inventarse: muchos menos halos que en depth. Los menús y pantallas de carga sin escena 3D se ven exactamente como en alternate. `flat_menus = 1` (por juego): las pantallas sin escena 3D se dibujan sin desplazamiento estéreo, para juegos cuyos menús 2D quedarían muy por detrás de la pantalla (EDF 6).
+- **Etapas de la escena**: cada vez que se borra la profundidad de la escena empieza una etapa con su propia proyección, y también al seguir en otra imagen de profundidad; un pase que vuelve a la imagen de una etapa anterior continúa esa etapa. Donde varias etapas tienen profundidad gana la última; `depth_layers = nearest` (por juego, EDF 6) toma la más cercana.
+- **Separación del HUD** (depth e hybrid, **experimental, desactivada por defecto**: `hud_separation = 1` en el perfil del juego): los juegos con DXVK / VKD3D dibujan la escena terminada en su back buffer y el HUD encima; la capa copia esa imagen justo después de que llegue la escena y reconstruye los ojos solo con la escena, con el HUD, la mira, los marcadores y los menús en el plano de la pantalla (registro: `HUD separation: on`). Guarda las copias de los 3 últimos fotogramas y usa la que coincide con cada fotograma (los juegos que graban en varios hilos, como EDF 6, presentan los fotogramas en otro orden); el HUD dibujado tras la copia se dibuja sin desplazamiento estéreo también en los ojos reales. Vale para back buffers de 8 y de 10 bits (juegos de Unreal), con o sin MSAA, y para juegos que dibujan en dos o tres back buffers por turnos (MotorStorm en RPCS3; registro: `the game draws into several back buffers in turn`). La copia se toma tras el primer dibujo en el back buffer; si las copias no encajan, la capa prueba sola tras el 2º, 3º... dibujo (registro: `now trying the copy after back buffer draw N`). **Ctrl+Shift+Bloq Despl** pasa por desactivada → automática → copia tras el dibujo 1, 2 ... 6 → desactivada; Ctrl+Shift+F9 lo guarda en el perfil (`hud_separation`, `hud_split`).
 
 ## Teclas en juego (Ctrl + Shift + …)
 
@@ -359,7 +451,7 @@ En los juegos de Unreal Engine las sombras (y otros efectos) se calculan despué
 
 - **Reconstrucciones en pantalla**: cuando el juego crea un shader de fragmentos o de cómputo, la capa busca el patrón de la reconstrucción (`ScreenPos.x × SceneDepth` multiplicado después por una matriz junto con el término de y) y lo cambia por `ScreenPos.x × SceneDepth − k · (SceneDepth − convergencia)`, deshaciendo el desplazamiento de ese ojo. Se hace antes de que el driver compile el shader: ningún fotograma sale mal y no cuesta nada durante la partida. El patrón es muy concreto (5 shaders de 457 en EDF World Brothers 2: sus proyecciones de sombras), así que está activo en todos los juegos.
 - **Reconstrucciones en los materiales**: los materiales de Unreal (pasada base, forward / translúcidos) también reconstruyen su posición en el mundo a partir del píxel, `mul(float4(SvPosition.xyz, 1), SVPositionToTranslatedWorld)`. Desplazada, esa posición cae al lado de la superficie; dentro de un objeto el lightmap volumétrico (luz del cielo / indirecta) es negro, así que las caras en sombra salían negras en un ojo. La capa cambia ahí `SvPosition.x` por `SvPosition.x − k · (1 − convergencia / W) · ancho del viewport / 2` (W de `SvPosition.w`; el ancho es el de la pasada del G-buffer, el registro lo dice como `scene viewport`). Las calcomanías (decals) y luces diferidas hacen lo mismo con la profundidad leída de una textura (`mul(float4(SvPosition.xy, SceneDepth, 1), SvPositionToDecal)`): ahí la corrección se aplica en la división por la w del resultado, que es 1 / W (una mancha de sangre en una pared se veía en un solo ojo en Warhammer 40,000: Boltgun 2).
-- **Mapas de sombras**: Unreal los dibuja con profundidad de 16 bits y la pasada previa de profundidad de la escena con 32 bits, así que las pipelines solo de profundidad de 16 bits se quedan sin desplazar. Solo en juegos de Unreal (`*-Shipping.exe`) o con `fix_shadows = 1`.
+- **Mapas de sombras**: Unreal los dibuja con profundidad de 16 bits y la pasada previa de profundidad de la escena con 32 bits, así que las pipelines solo de profundidad de 16 bits se quedan sin desplazar. Solo en juegos de Unreal (`*-Shipping.exe`) o con `fix_shadows = 1`. Las pipelines se reconocen tanto con dynamic rendering (DXVK, VKD3D-Proton) como con render passes clásicos (juegos Vulkan nativos: la capa apunta en qué dibuja cada subpass). Para juegos cuyos mapas de sombras no son de 16 bits, `shift_shadows = 0` deja sin desplazar todas las pipelines solo de profundidad (un juego con pasada previa de profundidad perdería la coincidencia de profundidad: pruébalo por juego).
 - **Ctrl+Shift+Pausa** activa/desactiva las correcciones en el juego para comparar. El registro dice cuántos shaders se han corregido (`fix_shadows: N shaders corrected...`). `fix_shadows = 0` lo desactiva todo.
 
 ## Luces encendidas en un solo ojo (`occlusion_queries`)
@@ -382,9 +474,10 @@ Herramientas para investigar otros juegos:
 ## Limitaciones conocidas
 
 - Juegos solo OpenGL: no. La geometría de mesh shaders queda plana.
-- Wayland: sin probar (se recomienda X11).
+- Wayland y gamescope (Modo Juego de Steam, Modo Juego de Bazzite): componen cada fotograma, lo que rompe el 3D secuencial. Usa una sesión X11.
+- Probado solo en Debian; Bazzite / sistemas inmutables sin probar (`install-bazzite.sh`).
 - El fantasma depende del monitor; los paneles sin LightBoost muestran más.
-- Replay: efectos que avanzan cada vez que se dibujan pueden diferir entre ojos.
+- Replay: efectos que avanzan cada vez que se dibujan pueden diferir entre ojos; los juegos que leen de la GPU constantemente pueden dar tirones en escenas pesadas (usa alternate o hybrid).
 
 ## Estructura
 
@@ -400,7 +493,8 @@ tools/3dvision-recorder  parte del grabador de vídeo fuera del juego (ffmpeg)
 tools/3dvision-shader-scan  busca en los shaders volcados las reconstrucciones de posición (sombras de Unreal)
 tools/3dvision-run     lanzador;  tools/set-120hz.sh  modo del monitor
 udev/                  regla udev (install-udev.sh)
-tests/                 app de prueba Vulkan (APP_DEPTH=1: escena 3D con profundidad, APP_MOVE=1, APP_STAGES=1/2: cámara lejana/cercana (2: la lejana solo un segundo de cada dos), APP_UNITY=1: escena 16:10 boca abajo con bandas, APP_DXVK=1/2/3: back buffer + HUD como DXVK (2: MSAA resuelto en la pasada, 3: MSAA dibujado desde búferes de comandos secundarios, como EDF 6), APP_BB10=1: back buffer de 10 bits, APP_PANEL=1: panel de HUD translúcido, APP_PRE=1: el primer dibujo en el back buffer no es la escena, APP_STAGES=3: escena principal, una capa con otra cámara en una segunda imagen de profundidad, escena principal otra vez (como EDF 6), APP_MENU_AT=N), simulación de la sincronización
+install.sh / install-bazzite.sh  instaladores (distribuciones normales / Bazzite y sistemas inmutables, sin probar)
+tests/                 app de prueba Vulkan (APP_DEPTH=1: escena 3D con profundidad, APP_MOVE=1, APP_STAGES=1/2: cámara lejana/cercana (2: la lejana solo un segundo de cada dos), APP_UNITY=1: escena 16:10 boca abajo con bandas, APP_DXVK=1/2/3: back buffer + HUD como DXVK (2: MSAA resuelto en la pasada, 3: MSAA dibujado desde búferes de comandos secundarios, como EDF 6), APP_BB10=1: back buffer de 10 bits, APP_BB2=1: dos back buffers por turnos, APP_SHADOW=1: pasada de mapa de sombras solo de profundidad, leída cada 100 fotogramas, APP_OCC=1/2: consultas de oclusión leídas tras cada present (2: las de ese fotograma), APP_TL=1: semáforo timeline como DXVK con 4 envíos por fotograma y un hilo que espera cada valor, APP_PANEL=1: panel de HUD translúcido, APP_PRE=1: el primer dibujo en el back buffer no es la escena, APP_STAGES=3: escena principal, una capa con otra cámara en una segunda imagen de profundidad, escena principal otra vez (como EDF 6), APP_MENU_AT=N), simulación de la sincronización
 ```
 
 Nota de licencia: el firmware del emisor es de NVIDIA y nunca se incluye; lo extraes de tu propia copia del driver.

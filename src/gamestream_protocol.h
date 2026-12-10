@@ -3,6 +3,9 @@
 // gamestream - protocolo entre la capa Vulkan (dentro del juego) y el daemon.
 // Socket UNIX abstracto, SOCK_SEQPACKET (cada mensaje llega entero), los
 // descriptores de memoria GPU viajan con SCM_RIGHTS.
+// OJO: la capa 3D Vision (3dvisionlinux/src/gamestream_protocol.h) y la capa VR
+// (3dvrlinux/src/gamestream_protocol.h) usan una copia de este archivo: si cambias el
+// protocolo, cópialo allí y recompila esos proyectos (./build.sh). Ver CLAUDE.md.
 #pragma once
 #include <stdint.h>
 
@@ -21,10 +24,12 @@ enum GsMsgType : uint32_t {
     GS_RELEASE,       // daemon -> capa: ya he copiado el slot N, puedes reutilizarlo
     GS_CTL,           // ctl -> daemon: orden de línea de comandos
     GS_CTL_REPLY,     // daemon -> ctl
+    GS_FILTER_NEXT,   // capa -> daemon: han pulsado la tecla de cambiar el filtro de la cámara
 };
 
 enum GsRole : uint32_t { GS_ROLE_GAME = 0, GS_ROLE_CTL = 1 };
-enum GsCtlCmd : uint32_t { GS_CTL_TOGGLE = 1, GS_CTL_START, GS_CTL_STOP, GS_CTL_STATUS, GS_CTL_QUIT };
+enum GsCtlCmd : uint32_t { GS_CTL_TOGGLE = 1, GS_CTL_START, GS_CTL_STOP, GS_CTL_STATUS, GS_CTL_QUIT, GS_CTL_FILTER_NEXT };
+#define GS_CTL_FILTER_SET 100   // + número de filtro: poner ese filtro de cámara
 
 struct GsHello {
     uint32_t type;      // GS_HELLO
@@ -49,7 +54,7 @@ struct GsTextures {
     uint8_t  device_uuid[16]; // VkPhysicalDeviceIDProperties::deviceUUID
     uint32_t pixfmt;          // 0 = BGRA8 (siempre por ahora)
     uint32_t stereo;          // 0 = 2D, 1 = 3D lado a lado comprimido (half SBS), 2 = lado a lado completo
-                              // (la capa 3D Vision; un mensaje sin este campo es 2D)
+                              // (la capa 3D Vision; un mensaje sin este campo es 2D). NO QUITAR
 };
 
 struct GsFrame {

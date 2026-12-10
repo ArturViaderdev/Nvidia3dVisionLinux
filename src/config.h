@@ -16,14 +16,15 @@ struct Config {
   bool hotkeys = true;
   bool passthrough = false;    // launcher/helper process: layer does nothing
   int ownWindow = 0;           // 0 present on the game window (default), 1 own full-screen window
-  int mode = 1;                // 1 replay (both eyes every game frame, default), 0 alternate (L/R frames),
+  int mode = 1;                // 0 alternate (L/R frames), 1 replay (both eyes every game frame, default),
                                // 2 depth (one game frame -> both eyes, rebuilt from the depth buffer)
                                // 3 hybrid (alternate L/R frames; each one also gives the other eye from its depth)
   float replayWarmup = 8.0f;   // replay: seconds of alternate at start (intros, shader compilation)
   float fpsLimit = 0.0f;       // extra game fps cap (pairs per second in replay). 0 = only the display sync
   bool gameSync = true;        // the game waits for the display (no frames rendered just to be dropped)
   float hudDepth = 0.0f;       // apparent depth of the HUD (same units as convergence). 0 = screen plane
-  bool autoSwitch = true;      // replay -> alternate automatically when the game reads back every frame
+  bool autoSwitch = false;     // replay -> alternate automatically when the game reads back every frame
+                               // (off by default: replay only when the profile asks for it, and then it stays)
   float zoom = 1.0f;           // 1 = whole game image in each eye; >1 zoom in
   int crop = 0;                // 0 off, -1 auto, 1 center 16:9, 2 always detect black bars
   // ---- 3D Vision
@@ -51,6 +52,23 @@ struct Config {
   // occlusion queries (light / flare visibility): 0 normal, 1 never "hidden" (each eye sees the
   // scene from its own side: a light seen by one eye only went on / off per eye, e.g. Serious Sam Fusion)
   int occlusionVisible = 0;
+  // replay: the second eye skips the shadow-map passes (depth-only, not the game's aspect) and uses
+  // the first eye's maps (experimental, per game)
+  bool replaySkipShadows = false;
+  // replay: a frame that cannot be replayed (the game needed the GPU mid-frame): 3 it gives the left
+  // eye and the next frame the right eye (alternate for that pair), 2 skip it (the last 3D pair
+  // stays on screen), 1 keep the last pair's right eye, 0 show it flat (2D)
+  int replayMono = 3;
+  // replay: answer polls of occlusion queries from the first eye's results (the replay re-runs them)
+  bool replayQueryCache = true;
+  // replay: a poll of occlusion queries already on the GPU waits up to this long (us) for them instead of
+  // answering "not ready" (each of those makes DXVK flush a submission that stays held): 0 = off
+  int replayQueryWaitUs = 8000;
+  // replay: a poll of an occlusion query not yet on the GPU first sleeps this long (us): 0 = off
+  int replayQueryThrottleUs = 500;
+  // replay: an occlusion query of the same frame that is not ready yet reads as visible (no polling;
+  // experimental: EDF 6 then culled its mountains or stuttered more)
+  bool replayPendingVisible = false;
   bool traceReadback = false;  // log the image -> buffer copies the game makes (what it reads back)
   bool dumpShaders = false;    // save every shader (SPIR-V) the game creates to ~/.cache/3dvision/shaders/<game>
   int fixShadows = 2;          // screen-space position rebuilds corrected (Unreal shadows): 0 off, 1 on, 2 auto

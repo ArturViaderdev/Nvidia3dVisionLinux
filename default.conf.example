@@ -19,9 +19,11 @@ swap_eyes = 0
 stereo = 1
 
 # Modo de 3D:
-#  replay    = cada fotograma del juego se dibuja dos veces (un ojo cada vez). Un juego
-#              a 60 fps da 60 fps por ojo y los dos ojos ven el mismo instante. (por defecto)
 #  alternate = un fotograma para cada ojo; el juego necesita ir a 120 fps para 60 por ojo.
+#              (por defecto: funciona con todos los juegos)
+#  replay    = cada fotograma del juego se dibuja dos veces (un ojo cada vez). Un juego
+#              a 60 fps da 60 fps por ojo y los dos ojos ven el mismo instante. Solo funciona
+#              en juegos que no leen resultados de la GPU a mitad de fotograma (pocos).
 #  depth     = un fotograma normal del juego -> los dos ojos, reconstruidos con el buffer de
 #              profundidad. Para juegos limitados a 60 fps que no admiten replay (60 por ojo).
 #  hybrid    = como alternate (un ojo real por fotograma) y el otro ojo reconstruido con la
@@ -32,8 +34,20 @@ mode = replay
 # Segundos en alternate al arrancar antes de pasar a replay (intros, carga de shaders). 0 = no
 replay_warmup = 8
 
-# Pasar solo de replay a alternate si el juego lee de la GPU en cada fotograma (1/0)
-auto_switch = 1
+# Con mode = replay: pasar solo a alternate si el juego lee de la GPU en cada fotograma (1/0)
+auto_switch = 0
+
+# Con mode = replay: el segundo ojo reutiliza los mapas de sombras del primero (menos GPU).
+# Experimental, mejor por juego; si las sombras fallan en un ojo, ponlo a 0. (1/0)
+replay_skip_shadows = 0
+
+# Con mode = replay: que hacer con un fotograma que no se puede repetir para el otro ojo:
+#  alternate = da el ojo izquierdo y el siguiente fotograma el derecho (ese par como en alternate);
+#              el siguiente vuelve a replay. Nunca 2D ni congelado
+#  skip      = omitirlo (sigue en pantalla el ultimo par 3D; puede congelarse si fallan muchos)
+#  hold_eye  = conservar el ojo derecho del par anterior (un fotograma mas viejo)
+#  2d        = mostrarlo plano
+replay_2d_frames = alternate
 
 # El juego espera a la pantalla (como vsync): no dibuja pares que nunca se verian. (1/0)
 game_sync = 1

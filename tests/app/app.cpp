@@ -1,3 +1,6 @@
+#include <thread>
+#include <atomic>
+#include <unistd.h>
 // Minimal Vulkan 1.3 test app that mimics how DXVK talks to the driver:
 // API 1.3, VkPhysicalDeviceFeatures2 + Vulkan12/13 feature chain, dynamic rendering,
 // mutable-format swapchain, FIFO/IMMEDIATE present, semaphores + fences.
@@ -213,6 +216,7 @@ int main(int argc, char** argv) {
   VkPipelineLayout layoutFor = pl;  // (APP_DXVK: the composite pipeline samples the scene)
   VkSampleCountFlagBits samplesFor = VK_SAMPLE_COUNT_1_BIT;  // (APP_DXVK=2: the HUD target is 4x MSAA)
   VkFormat fmtFor = viewFmt;
+  bool depthOnlyFor = false;  // (APP_SHADOW: a depth-only shadow-map pipeline)
   bool blendFor = false;  // (APP_PANEL: dst * 0.5 + src)  // (APP_BB10=1: the back buffer is 10-bit, as in Unreal games)
   auto pipe = [&](VkShaderModule vs, VkShaderModule fs, bool ztest, bool withDepth) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -238,18 +242,18 @@ int main(int argc, char** argv) {
       cba.alphaBlendOp = VK_BLEND_OP_ADD;
     }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = 1; cb.pAttachments = &cba;
+    cb.attachmentCount = depthOnlyFor ? 0 : 1; cb.pAttachments = &cba;
     cb.blendConstants[0] = cb.blendConstants[1] = cb.blendConstants[2] = cb.blendConstants[3] = 0.35f;
     VkDynamicState ds[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = 2; dy.pDynamicStates = ds;
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = 1; ri.pColorAttachmentFormats = &fmtFor;
+    ri.colorAttachmentCount = depthOnlyFor ? 0 : 1; ri.pColorAttachmentFormats = &fmtFor;
     if (withDepth) ri.depthAttachmentFormat = dfmt;
     VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     dss.depthTestEnable = ztest; dss.depthWriteEnable = ztest; dss.depthCompareOp = VK_COMPARE_OP_LESS;
     VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
-    g.stageCount = 2; g.pStages = st; g.pVertexInputState = &vi; g.pInputAssemblyState = &ia;
+    g.stageCount = depthOnlyFor ? 1 : 2; g.pStages = st; g.pVertexInputState = &vi; g.pInputAssemblyState = &ia;
     g.pViewportState = &vp; g.pRasterizationState = &rs; g.pMultisampleState = &ms;
     g.pColorBlendState = &cb; g.pDynamicState = &dy; g.layout = layoutFor;
     if (withDepth) g.pDepthStencilState = &dss;
@@ -258,6 +262,84 @@ int main(int argc, char** argv) {
     return p;
   };
   VkPipeline pScene = depth ? pipe(vs3, fs3, true, true) : pipe(vsS, fs, false, false);
+  // APP_SHADOW=1 (with APP_DEPTH): a 1024x1024 depth-only shadow-map pass before the scene, cleared
+  // from UNDEFINED every frame like DXVK does; every 100 frames its content is read back
+  const bool shadow = depth && getenv("APP_SHADOW") && getenv("APP_SHADOW")[0] == '1';
+  // APP_TL=1: DXVK-like timeline semaphore: 4 submissions per frame signal increasing values, and
+  // a "finisher" thread waits for every value in order (as DXVK retires its command lists)
+  const bool tl = getenv("APP_TL") && getenv("APP_TL")[0] == '1';
+  VkSemaphore tlSem = VK_NULL_HANDLE;
+  uint64_t tlValue = 0;
+  std::atomic<uint64_t> tlRetired{0};
+  std::atomic<bool> tlStop{false};
+  std::thread tlThread;
+  if (tl) {
+    VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci};
+    CK(vkCreateSemaphore(dev, &sci, nullptr, &tlSem));
+    tlThread = std::thread([&] {
+      uint64_t next = 1;
+      while (!tlStop) {
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1; wi.pSemaphores = &tlSem; wi.pValues = &next;
+        if (vkWaitSemaphores(dev, &wi, 100000000ull) == VK_SUCCESS) tlRetired = next++;
+      }
+    });
+  }
+  // APP_OCC=1 (with APP_DXVK): 8 occlusion queries per frame around scene draws (two halves of a
+  // pool, frame parity); after each present the previous frame's are polled without waiting, as
+  // DXVK games do (counts the polls that found them not ready)
+  const bool occ = depth && getenv("APP_OCC") && getenv("APP_OCC")[0] >= '1';
+  VkQueryPool occPool = VK_NULL_HANDLE;
+  uint64_t occNotReady = 0, occReady = 0;
+  if (occ) {
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_OCCLUSION; qi.queryCount = 16;
+    CK(vkCreateQueryPool(dev, &qi, nullptr, &occPool));
+  }
+  VkPipeline pShadow = VK_NULL_HANDLE;
+  VkImage shImg = VK_NULL_HANDLE;
+  VkImageView shView = VK_NULL_HANDLE;
+  VkBuffer shBuf = VK_NULL_HANDLE;
+  void* shMap = nullptr;
+  if (shadow) {
+    depthOnlyFor = true;
+    pShadow = pipe(vs3, fs3, true, true);
+    depthOnlyFor = false;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ic.imageType = VK_IMAGE_TYPE_2D; ic.format = dfmt; ic.extent = {1024, 1024, 1};
+    ic.mipLevels = 1; ic.arrayLayers = 1; ic.samples = VK_SAMPLE_COUNT_1_BIT;
+    ic.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    CK(vkCreateImage(dev, &ic, nullptr, &shImg));
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(dev, shImg, &mr);
+    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ma.allocationSize = mr.size;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+      if (mr.memoryTypeBits & (1u << i)) { ma.memoryTypeIndex = i; break; }
+    VkDeviceMemory m;
+    CK(vkAllocateMemory(dev, &ma, nullptr, &m));
+    vkBindImageMemory(dev, shImg, m, 0);
+    VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    v.image = shImg; v.viewType = VK_IMAGE_VIEW_TYPE_2D; v.format = dfmt;
+    v.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    CK(vkCreateImageView(dev, &v, nullptr, &shView));
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bc.size = 1024 * 1024 * 4; bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    CK(vkCreateBuffer(dev, &bc, nullptr, &shBuf));
+    vkGetBufferMemoryRequirements(dev, shBuf, &mr);
+    ma.allocationSize = mr.size;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+      if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+          (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { ma.memoryTypeIndex = i; break; }
+    VkDeviceMemory bm;
+    CK(vkAllocateMemory(dev, &ma, nullptr, &bm));
+    vkBindBufferMemory(dev, shBuf, bm, 0);
+    vkMapMemory(dev, bm, 0, VK_WHOLE_SIZE, 0, &shMap);
+  }
   VkPipeline pHud = pipe(vsH, fs, false, depth && !unity);  // (APP_UNITY: the HUD pass has no depth)
   VkPipeline pHud2 = pipe(mod(spv_hud2_vert, sizeof(spv_hud2_vert)), fs, false, depth && !unity);
   // APP_DXVK=1: like DXVK / VKD3D: scene -> texture; full-screen composite into the game's back
@@ -269,6 +351,8 @@ int main(int argc, char** argv) {
   VkPipeline pComp = VK_NULL_HANDLE, pHudBB = VK_NULL_HANDLE, pHud2BB = VK_NULL_HANDLE, pPanelBB = VK_NULL_HANDLE;
   VkImage sceneImg = VK_NULL_HANDLE, bbImg = VK_NULL_HANDLE;
   VkImageView sceneView = VK_NULL_HANDLE, bbView = VK_NULL_HANDLE;
+  VkImage bbImg2 = VK_NULL_HANDLE;
+  VkImageView bbView2 = VK_NULL_HANDLE;
   VkDescriptorSet dset = VK_NULL_HANDLE;
   VkPipelineLayout compLayout = VK_NULL_HANDLE;
   if (dxvk) {
@@ -302,6 +386,9 @@ int main(int argc, char** argv) {
     };
     mkImg(&sceneImg, &sceneView, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     mkImg(&bbImg, &bbView, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_1_BIT, bb10);
+    // APP_BB2=1: two back buffers used in turn (MotorStorm on RPCS3)
+    if (getenv("APP_BB2") && getenv("APP_BB2")[0] == '1')
+      mkImg(&bbImg2, &bbView2, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_1_BIT, bb10);
     if (dxvkMode >= 2) mkImg(&msImg, &msView, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_4_BIT);
     VkDescriptorSetLayoutBinding b0{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -365,6 +452,8 @@ int main(int argc, char** argv) {
   for (int i = 0; i < F; ++i) { vkCreateSemaphore(dev, &semci, nullptr, &acq[i]); vkCreateFence(dev, &fci, nullptr, &fen[i]); }
   for (uint32_t i = 0; i < ni; ++i) vkCreateSemaphore(dev, &semci, nullptr, &done[i]);
 
+  const VkImage bbImgA = bbImg;
+  const VkImageView bbViewA = bbView;
   for (int f = 0; f < frames; ++f) {
     int s = f % F;
     vkWaitForFences(dev, 1, &fen[s], VK_TRUE, UINT64_MAX);
@@ -386,6 +475,25 @@ int main(int argc, char** argv) {
       };
       VkViewport vpx{0, 0, float(ext.width), float(ext.height), 0, 1};
       VkRect2D scx{{0, 0}, ext};
+      VkImage bbImg = (bbImg2 && (f & 1)) ? bbImg2 : bbImgA;
+      VkImageView bbView = (bbImg2 && (f & 1)) ? bbView2 : bbViewA;
+      if (shadow) {  // 0. shadow map (depth only, not the game's aspect)
+        barrier(shImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+        VkRenderingAttachmentInfo sz{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        sz.imageView = shView; sz.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        sz.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sz.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        sz.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo shi{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        shi.renderArea = {{0, 0}, {1024, 1024}}; shi.layerCount = 1; shi.pDepthAttachment = &sz;
+        vkCmdBeginRendering(cb, &shi);
+        VkViewport sv{0, 0, 1024, 1024, 0, 1};
+        VkRect2D ss{{0, 0}, {1024, 1024}};
+        vkCmdSetViewport(cb, 0, 1, &sv); vkCmdSetScissor(cb, 0, 1, &ss);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pShadow);
+        for (int d = 0; d < 8; ++d) vkCmdDraw(cb, 24, 32, 0, d * 32);
+        vkCmdEndRendering(cb);
+        barrier(shImg, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+      }
       // 1. the scene into its texture (with the depth)
       barrier(sceneImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(dimg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -400,11 +508,16 @@ int main(int argc, char** argv) {
       VkRenderingInfo sri{VK_STRUCTURE_TYPE_RENDERING_INFO};
       sri.renderArea = {{0, 0}, ext}; sri.layerCount = 1; sri.colorAttachmentCount = 1; sri.pColorAttachments = &sa;
       sri.pDepthAttachment = &za;
+      if (occ) vkCmdResetQueryPool(cb, occPool, (f & 1) * 8, 8);
       vkCmdBeginRendering(cb, &sri);
       vkCmdSetViewport(cb, 0, 1, &vpx); vkCmdSetScissor(cb, 0, 1, &scx);
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pScene);
       static const bool mv = getenv("APP_MOVE") && getenv("APP_MOVE")[0] == '1';
-      for (int d = 0; d < 8; ++d) vkCmdDraw(cb, 24, 32, 0, d * 32 + (mv ? f * 256 : 0));
+      for (int d = 0; d < 8; ++d) {
+        if (occ) vkCmdBeginQuery(cb, occPool, (f & 1) * 8 + d, 0);
+        vkCmdDraw(cb, 24, 32, 0, d * 32 + (mv ? f * 256 : 0));
+        if (occ) vkCmdEndQuery(cb, occPool, (f & 1) * 8 + d);
+      }
       vkCmdEndRendering(cb);
       // 2. composite into the back buffer, HUD on top in the same pass
       barrier(sceneImg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -630,13 +743,86 @@ int main(int argc, char** argv) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1; si.pWaitSemaphores = &acq[s]; si.pWaitDstStageMask = &ws;
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done[idx];
+    VkSemaphore sigs2[2] = {done[idx], tlSem};
+    uint64_t sigVals[2] = {0, 0};
+    VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    if (tl) {
+      // APP_TL: like DXVK, three small flushes then the frame, each signalling the next value
+      for (int k = 0; k < 3; ++k) {
+        uint64_t v = ++tlValue;
+        VkTimelineSemaphoreSubmitInfo t1{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        t1.signalSemaphoreValueCount = 1; t1.pSignalSemaphoreValues = &v;
+        VkSubmitInfo e{VK_STRUCTURE_TYPE_SUBMIT_INFO, &t1};
+        e.signalSemaphoreCount = 1; e.pSignalSemaphores = &tlSem;
+        CK(vkQueueSubmit(q, 1, &e, VK_NULL_HANDLE));
+      }
+      sigVals[1] = ++tlValue;
+      tsi.signalSemaphoreValueCount = 2; tsi.pSignalSemaphoreValues = sigVals;
+      si.pNext = &tsi;
+      si.signalSemaphoreCount = 2; si.pSignalSemaphores = sigs2;
+    } else {
+      si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done[idx];
+    }
     CK(vkQueueSubmit(q, 1, &si, fen[s]));
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &done[idx];
     pi.swapchainCount = 1; pi.pSwapchains = &sw; pi.pImageIndices = &idx;
     CK(vkQueuePresentKHR(q, &pi));
+    if (tl && f % 100 == 99) {
+      printf("app: timeline: %llu signalled, %llu retired\n", (unsigned long long)tlValue,
+             (unsigned long long)tlRetired.load());
+      fflush(stdout);
+    }
+    if (occ && f > 0) {  // the previous frame's queries, polled like a D3D11 game on DXVK
+      for (int k = 0; k < 8; ++k) {
+        uint64_t v = 0;
+        for (int tries = 0; tries < 50; ++tries) {
+          // (APP_OCC=2: this frame's queries, right after its present: the replay is running)
+          const int pf = getenv("APP_OCC")[0] == '2' ? f : f - 1;
+          VkResult r = vkGetQueryPoolResults(dev, occPool, (pf & 1) * 8 + k, 1, 8, &v, 8, VK_QUERY_RESULT_64_BIT);
+          if (r == VK_SUCCESS) { ++occReady; break; }
+          ++occNotReady;
+          usleep(100);
+        }
+      }
+      if (f % 100 == 99) {
+        printf("app: occlusion polls: %llu ready, %llu not ready\n", (unsigned long long)occReady,
+               (unsigned long long)occNotReady);
+        fflush(stdout);
+      }
+    }
+    if (shadow && f % 100 == 99) {  // what the shadow map holds after both eyes
+      vkDeviceWaitIdle(dev);
+      VkCommandBuffer rb = cbs[s];
+      vkResetCommandBuffer(rb, 0);
+      VkCommandBufferBeginInfo rbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      vkBeginCommandBuffer(rb, &rbi);
+      VkImageMemoryBarrier x{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      x.oldLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL; x.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; x.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      x.image = shImg; x.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+      vkCmdPipelineBarrier(rb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &x);
+      VkBufferImageCopy c{};
+      c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+      c.imageExtent = {1024, 1024, 1};
+      vkCmdCopyImageToBuffer(rb, shImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shBuf, 1, &c);
+      x.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; x.newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+      vkCmdPipelineBarrier(rb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &x);
+      vkEndCommandBuffer(rb);
+      VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      rsi.commandBufferCount = 1; rsi.pCommandBuffers = &rb;
+      vkResetFences(dev, 1, &fen[s]);
+      CK(vkQueueSubmit(q, 1, &rsi, fen[s]));
+      vkWaitForFences(dev, 1, &fen[s], VK_TRUE, UINT64_MAX);
+      const float* d = (const float*)shMap;
+      uint32_t drawn = 0;
+      for (uint32_t i = 0; i < 1024 * 1024; ++i) drawn += d[i] < 1.0f;
+      printf("app: shadow map after frame %d: %.1f%% drawn\n", f, 100.0 * drawn / (1024.0 * 1024.0));
+      fflush(stdout);
+    }
   }
+  if (tl) { tlStop = true; tlThread.join(); }
   vkDeviceWaitIdle(dev);
   printf("app: done %d frames\n", frames);
   vkDestroySwapchainKHR(dev, sw, nullptr);

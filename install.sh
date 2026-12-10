@@ -58,7 +58,9 @@ cat <<EOT
 
 Listo. Opciones de lanzamiento en Steam (Propiedades del juego > General):
 
-  $HOME/.local/bin/3dvision-run %command%
+  NV3D_MODE=replay $HOME/.local/bin/3dvision-run %command%
+
+  (replay = el mejor; alternate = la mitad de fps por ojo; hybrid = tercera opcion, con algunos fallos)
 
 Monitor a 1920x1080 120 Hz:   tools/set-120hz.sh
 Prueba de sincronizacion:     NV3D_TEST_PATTERN=1 + Ctrl+Shift+F10 en juego (ver README)
