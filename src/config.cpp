@@ -121,6 +121,13 @@ static void ApplyKey(const char* key, const char* val) {
     g_cfg.replayPendingVisible = !strcasecmp(val, "visible");
   else if (!strcmp(key, "replay_2d_frames"))
     g_cfg.replayMono = !strcasecmp(val, "2d") ? 0 : !strcasecmp(val, "hold_eye") ? 1 : !strcasecmp(val, "skip") ? 2 : 3;
+  else if (!strcmp(key, "replay_fallback"))
+    g_cfg.replayFallback = (!strcasecmp(val, "off") || !strcasecmp(val, "0") || !strcasecmp(val, "no") ||
+                            !strcasecmp(val, "alternate")) ? 0 : 1;
+  else if (!strcmp(key, "replay_fallback_frames"))
+    g_cfg.replayFallbackFails = std::clamp(atoi(val), 1, 60);
+  else if (!strcmp(key, "replay_fallback_seconds"))
+    g_cfg.replayFallbackSecs = std::clamp(float(atof(val)), 1.0f, 120.0f);
   else if (!strcmp(key, "occlusion_queries")) g_cfg.occlusionVisible = !strcasecmp(val, "visible") ? 1 : 0;
   else if (!strcmp(key, "stream_sbs")) g_cfg.streamFull = !strcasecmp(val, "full");
   else if (!strcmp(key, "hud_split")) {
@@ -202,7 +209,7 @@ static void LoadEnv() {
                                 "hide_extensions", "patch_shaders", "log_level", "hotkeys", "emitter",
                                 "emitter_delay_us", "emitter_invert", "emitter_button", "refresh",
                                 "present_images", "test_pattern", "input", "skip_repeats", "shift_shadows", "hide_mesh_shaders", "record_width",
-                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "stream", "stream_sbs", "occlusion_queries", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_query_cache", "replay_pending_queries", "replay_query_wait_ms", "replay_query_throttle_ms"};
+                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "stream", "stream_sbs", "occlusion_queries", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_fallback", "replay_fallback_frames", "replay_fallback_seconds", "replay_query_cache", "replay_pending_queries", "replay_query_wait_ms", "replay_query_throttle_ms"};
   for (const char* k : kKeys) {
     std::string env = "NV3D_";
     for (const char* c = k; *c; ++c) env += char(toupper(*c));
@@ -295,6 +302,7 @@ void SaveConfig() {
   if (g_cfg.replaySkipShadows) fprintf(f, "replay_skip_shadows = 1\n");
   if (g_cfg.replayMono != 3)
     fprintf(f, "replay_2d_frames = %s\n", g_cfg.replayMono == 2 ? "skip" : g_cfg.replayMono ? "hold_eye" : "2d");
+  if (g_cfg.replayFallback != 1) fprintf(f, "replay_fallback = off\n");
   fclose(f);
   struct stat st;
   if (stat(g_profile.c_str(), &st) == 0) g_profileMtime = st.st_mtime;

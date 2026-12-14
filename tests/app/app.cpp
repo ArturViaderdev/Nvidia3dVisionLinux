@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
   const bool shadow = depth && getenv("APP_SHADOW") && getenv("APP_SHADOW")[0] == '1';
   // APP_TL=1: DXVK-like timeline semaphore: 4 submissions per frame signal increasing values, and
   // a "finisher" thread waits for every value in order (as DXVK retires its command lists)
-  const bool tl = getenv("APP_TL") && getenv("APP_TL")[0] == '1';
+  const bool tl = getenv("APP_TL") && getenv("APP_TL")[0] >= '1';
   VkSemaphore tlSem = VK_NULL_HANDLE;
   uint64_t tlValue = 0;
   std::atomic<uint64_t> tlRetired{0};
@@ -756,10 +756,29 @@ int main(int argc, char** argv) {
         e.signalSemaphoreCount = 1; e.pSignalSemaphores = &tlSem;
         CK(vkQueueSubmit(q, 1, &e, VK_NULL_HANDLE));
       }
+      // APP_READBACK=N: every N frames the CPU waits mid-frame for the last flush (a D3D11 Map of a
+      // staging buffer: a wait on a held value, the frame cannot be replayed)
+      static const int rbEvery = getenv("APP_READBACK") ? atoi(getenv("APP_READBACK")) : 0;
+      if (rbEvery > 0 && f % rbEvery == rbEvery - 1) {
+        uint64_t want = tlValue;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1; wi.pSemaphores = &tlSem; wi.pValues = &want;
+        CK(vkWaitSemaphores(dev, &wi, 5000000000ull));
+      }
       sigVals[1] = ++tlValue;
       tsi.signalSemaphoreValueCount = 2; tsi.pSignalSemaphoreValues = sigVals;
       si.pNext = &tsi;
       si.signalSemaphoreCount = 2; si.pSignalSemaphores = sigs2;
+      if (getenv("APP_TL")[0] == '2') {  // the frame waits for the last flush (a wait on a held value)
+        static VkSemaphore w2[2];
+        static uint64_t wv[2];
+        static VkPipelineStageFlags wst[2];
+        w2[0] = acq[s]; w2[1] = tlSem;
+        wv[0] = 0; wv[1] = tlValue - 1;
+        wst[0] = ws; wst[1] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        si.waitSemaphoreCount = 2; si.pWaitSemaphores = w2; si.pWaitDstStageMask = wst;
+        tsi.waitSemaphoreValueCount = 2; tsi.pWaitSemaphoreValues = wv;
+      }
     } else {
       si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done[idx];
     }

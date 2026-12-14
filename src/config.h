@@ -58,7 +58,11 @@ struct Config {
   // replay: a frame that cannot be replayed (the game needed the GPU mid-frame): 3 it gives the left
   // eye and the next frame the right eye (alternate for that pair), 2 skip it (the last 3D pair
   // stays on screen), 1 keep the last pair's right eye, 0 show it flat (2D)
-  int replayMono = 3;
+  int replayMono = 3;  // replay_2d_frames: 0 2d, 1 hold_eye, 2 skip, 3 alternate
+  int replayFallback = 1;      // replay_fallback: 1 hybrid (while many frames cannot be replayed, hybrid mode
+                               // for a while, then replay again), 0 off
+  int replayFallbackFails = 8; // replay_fallback_frames: that many of the last 60 frames not replayed -> hybrid
+  float replayFallbackSecs = 5.0f;  // replay_fallback_seconds: first stay in hybrid (doubles if replay fails again soon)
   // replay: answer polls of occlusion queries from the first eye's results (the replay re-runs them)
   bool replayQueryCache = true;
   // replay: a poll of occlusion queries already on the GPU waits up to this long (us) for them instead of
@@ -76,6 +80,9 @@ struct Config {
 };
 
 Config& Cfg();
+// replay mode that switches to hybrid mode for a while when many frames cannot be replayed
+// (replay_fallback = hybrid): the depth machinery is ready, but only runs while in hybrid
+inline bool ReplayHybridCfg() { return Cfg().mode == 1 && Cfg().replayFallback == 1; }
 float HudFactor();            // 1 - convergence / hud_depth (0 when hud_depth = 0)
 void LoadConfig();            // env + config files; call once at startup
 const char* ModeName(int mode);

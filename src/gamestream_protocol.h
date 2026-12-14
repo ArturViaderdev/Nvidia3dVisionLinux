@@ -27,7 +27,9 @@ enum GsMsgType : uint32_t {
     GS_FILTER_NEXT,   // capa -> daemon: han pulsado la tecla de cambiar el filtro de la cámara
 };
 
-enum GsRole : uint32_t { GS_ROLE_GAME = 0, GS_ROLE_CTL = 1 };
+// GS_ROLE_DESKTOP: gamestream-desktop (captura del escritorio entero, para juegos con
+// antitrampas en los que no se carga la capa). Para el daemon es como un juego más.
+enum GsRole : uint32_t { GS_ROLE_GAME = 0, GS_ROLE_CTL = 1, GS_ROLE_DESKTOP = 2 };
 enum GsCtlCmd : uint32_t { GS_CTL_TOGGLE = 1, GS_CTL_START, GS_CTL_STOP, GS_CTL_STATUS, GS_CTL_QUIT, GS_CTL_FILTER_NEXT };
 #define GS_CTL_FILTER_SET 100   // + número de filtro: poner ese filtro de cámara
 
@@ -55,6 +57,8 @@ struct GsTextures {
     uint32_t pixfmt;          // 0 = BGRA8 (siempre por ahora)
     uint32_t stereo;          // 0 = 2D, 1 = 3D lado a lado comprimido (half SBS), 2 = lado a lado completo
                               // (la capa 3D Vision; un mensaje sin este campo es 2D). NO QUITAR
+    uint32_t stream_stereo[GS_MAX_STREAMS];   // lo mismo por salida (0 = como 'stereo'): la grabación
+                              // MV-HEVC pide su salida en SBS completo y el directo sigue en half SBS. NO QUITAR
 };
 
 struct GsFrame {
@@ -71,6 +75,9 @@ struct GsStart {
     uint32_t fps;
     uint32_t nstreams;  // cuántas resoluciones de salida
     uint32_t width[GS_MAX_STREAMS], height[GS_MAX_STREAMS];   // 0x0 = la del juego
+    // capa 3D: salidas que van en lado a lado completo (bit k = salida k; cada ojo al tamaño
+    // pedido): la grabación MV-HEVC. Las capas que no lo conocen lo ignoran. NO QUITAR
+    uint32_t sbs_full_mask;
 };
 
 struct GsSimple {       // GS_TOGGLE, GS_STOP

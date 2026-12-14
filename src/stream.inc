@@ -40,6 +40,8 @@ struct Streamer {
   std::atomic<bool> want{false};
   std::mutex reqM;
   uint32_t reqN = 1, reqW[GS_MAX_STREAMS] = {}, reqH[GS_MAX_STREAMS] = {};
+  uint32_t reqFullMask = 0;  // outputs in full SBS (gamestreamd's MV-HEVC recording)
+  uint32_t fullMask = 0;     // the same, for the buffers made
   std::atomic<uint32_t> reqFps{60}, session{0};
 
   std::mutex resM;  // the resources below
@@ -134,9 +136,10 @@ static void StreamHandle(Streamer* s, const char* buf, ssize_t n) {
   if (n < 4) return;
   uint32_t type;
   memcpy(&type, buf, 4);
-  if (type == GS_START && n >= ssize_t(sizeof(GsStart))) {
-    GsStart st;
-    memcpy(&st, buf, sizeof st);
+  // (sbs_full_mask is newer: an older gamestreamd sends the message without it)
+  if (type == GS_START && n >= ssize_t(offsetof(GsStart, sbs_full_mask))) {
+    GsStart st{};
+    memcpy(&st, buf, std::min<size_t>(size_t(n), sizeof st));
     if (st.version != GS_PROTO_VERSION) {
       Log(0, "live streaming: gamestreamd speaks protocol %u, this layer %u: rebuild 3dvisionlinux with the "
              "gamestream_protocol.h of the installed gamecapture", st.version, GS_PROTO_VERSION);
@@ -146,11 +149,13 @@ static void StreamHandle(Streamer* s, const char* buf, ssize_t n) {
     {
       std::lock_guard<std::mutex> l(s->reqM);
       s->reqN = std::min<uint32_t>(std::max<uint32_t>(st.nstreams, 1), GS_MAX_STREAMS);
+      s->reqFullMask = st.sbs_full_mask;
       for (uint32_t k = 0; k < s->reqN; ++k) {
         s->reqW[k] = st.width[k];
         s->reqH[k] = st.height[k];
         char b[32];
-        snprintf(b, sizeof b, "%s%ux%u", k ? " + " : "", st.width[k], st.height[k]);
+        snprintf(b, sizeof b, "%s%ux%u%s", k ? " + " : "", st.width[k], st.height[k],
+                 (st.sbs_full_mask >> k) & 1 ? " (full SBS)" : "");
         sizes += b;
       }
     }
@@ -303,12 +308,16 @@ static bool StreamCreate(Streamer* s, uint32_t fam, VkExtent2D eye, VkFormat eye
   {
     std::lock_guard<std::mutex> lr(s->reqM);
     s->nstreams = s->reqN;
+    s->fullMask = 0;
     for (uint32_t k = 0; k < s->nstreams; ++k) {
       uint32_t w = s->reqW[k], h = s->reqH[k];
+      // full SBS for this output: stream_sbs = full, or gamestreamd asks for it (MV-HEVC recording)
+      const bool full = Cfg().streamFull || ((s->reqFullMask >> k) & 1);
+      if (full) s->fullMask |= 1u << k;
       if (!w || !h) {
-        w = Cfg().streamFull ? eye.width * 2 : eye.width;
+        w = full ? eye.width * 2 : eye.width;
         h = eye.height;
-      } else if (Cfg().streamFull) {
+      } else if (full) {
         w *= 2;
       }
       s->outW[k] = w & ~3u;  // even halves, even size for NVENC
@@ -405,6 +414,7 @@ static bool StreamCreate(Streamer* s, uint32_t fam, VkExtent2D eye, VkFormat eye
     memcpy(t.device_uuid, dd->streamUuid, 16);
     t.pixfmt = 0;  // BGRA8
     t.stereo = Cfg().streamFull ? 2 : 1;  // la cámara de gamestreamd se pone en los dos ojos
+    for (uint32_t k = 0; k < s->nstreams; ++k) t.stream_stereo[k] = ((s->fullMask >> k) & 1) ? 2 : 1;
     ok = StreamSend(s, &t, sizeof t, fds.data(), int(fds.size()));
     if (!ok) Log(0, "live streaming: could not hand the buffers to gamestreamd");
   }
@@ -418,7 +428,7 @@ static bool StreamCreate(Streamer* s, uint32_t fam, VkExtent2D eye, VkFormat eye
   s->nextDue = 0;
   for (uint32_t k = 0; k < s->nstreams; ++k)
     Log(1, "live streaming: %ux%u side by side (%s), each eye %ux%u, %u fps", s->outW[k], s->outH[k],
-        Cfg().streamFull ? "full SBS" : "half SBS", s->outW[k] / 2, s->outH[k], s->fps);
+        ((s->fullMask >> k) & 1) ? "full SBS" : "half SBS", s->outW[k] / 2, s->outH[k], s->fps);
   return true;
 }
 

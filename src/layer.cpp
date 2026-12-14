@@ -365,6 +365,13 @@ struct DeviceData {
   struct RecGroup { size_t cbEnd; std::vector<VkSemaphore> sems; std::vector<uint64_t> vals; };
   std::vector<RecGroup> recGroups;
   std::unordered_map<VkSemaphore, uint64_t> heldTimeline;  // signals delayed until after the replay
+  // shadow timeline semaphores: a held submission signals our copy of the game's semaphore with the
+  // same value, so a submission on another queue that waits for it (DXVK's transfer / compute
+  // queue, EDF 5 every frame) can wait for our copy instead: the GPU order is kept and the frame
+  // can still be replayed (that wait used to give up the replay)
+  struct Shadow { VkSemaphore sem = VK_NULL_HANDLE; uint64_t max = 0; };
+  std::unordered_map<VkSemaphore, Shadow> shadowSems;
+  std::atomic<uint32_t> waitsRedirected{0};
   std::vector<VkFence> heldFences;
   bool recMono = false;                       // replay impossible this frame (app needed a signal early)
   std::mutex semLock;
@@ -386,6 +393,7 @@ struct DeviceData {
   // replay: the game's submissions. A game blocked on a held signal stops submitting; the usual
   // longest pause between two submissions of a frame tells how long a pause is not a block
   std::atomic<uint64_t> lastSubmitNs{0}, frameMaxGapNs{0}, submitGapNs{8000000};
+  std::atomic<uint64_t> lastAbortNs{0};  // when the last replay was given up (NowNs)
   std::atomic<uint32_t> abortQuick{0}, abortLimit{0}, abortBusySpared{0};
   // diagnosis: submissions per frame, for replayed frames and at the moment a frame could not be
   std::atomic<uint32_t> frameSubmits{0};
@@ -412,6 +420,15 @@ struct DeviceData {
   // ---- depth mode
   bool depthMode = false;
   bool hybrid = false;       // mode = hybrid: depthMode machinery, but each frame renders one real eye
+  bool replayHybrid = false; // replay with replay_fallback = hybrid: the depth machinery is ready (images,
+                             // shaders) and runs (depthMode) only while switched to hybrid mode
+  bool depthArmed = false;   // depth / hybrid images and views are tracked (also while depthMode is off)
+  // replay_fallback = hybrid: frames not replayed among the last 64 (bits), when to go back to replay,
+  // how long the next stay in hybrid is, when replay last came back
+  uint64_t failBits = 0;
+  Clock::time_point hybridUntil{}, replayBackAt{};
+  double fallbackSecs = 0;
+  std::atomic<uint32_t> fallbackSwitches{0};
   std::atomic<uint64_t> lastDepthFrame{UINT64_MAX};  // frame of the last scene depth copy (menus: none)
   // projection samples are grouped by "stage" of the scene: how many times its depth was cleared
   // in the frame. Some games draw the far scene with one camera, clear the depth and draw the near
@@ -1065,7 +1082,7 @@ void NoteSceneViewport(DeviceData* dd, uint32_t n, const VkViewport* v) {
 VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImage(VkDevice device, const VkImageCreateInfo* ci,
                                                 const VkAllocationCallbacks* a, VkImage* img) {
   DeviceData* dd = Dev(device);
-  if (Cfg().traceReadback && !dd->depthMode) {
+  if (Cfg().traceReadback && !dd->depthArmed) {
     VkResult r = dd->d.CreateImage(device, ci, a, img);
     if (r == VK_SUCCESS) {
       std::lock_guard<std::mutex> l(dd->trLock);
@@ -1073,9 +1090,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImage(VkDevice device, const VkImageCr
     }
     return r;
   }
-  bool depth = dd->depthMode && IsDepthFormat(ci->format) && ci->imageType == VK_IMAGE_TYPE_2D &&
+  bool depth = dd->depthArmed && IsDepthFormat(ci->format) && ci->imageType == VK_IMAGE_TYPE_2D &&
                (ci->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-  bool color = dd->depthMode && !depth && ci->imageType == VK_IMAGE_TYPE_2D &&
+  bool color = dd->depthArmed && !depth && ci->imageType == VK_IMAGE_TYPE_2D &&
                (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && ci->mipLevels >= 1;
   if (color) {  // possibly the game's back buffer: the layer may copy it (scene before the HUD)
     VkImageCreateInfo c = *ci;
@@ -1098,7 +1115,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImage(VkDevice device, const VkImageCr
 }
 VKAPI_ATTR void VKAPI_CALL hook_DestroyImage(VkDevice device, VkImage img, const VkAllocationCallbacks* a) {
   DeviceData* dd = Dev(device);
-  if (dd->depthMode && img) {
+  if (dd->depthArmed && img) {
     std::lock_guard<std::mutex> l(dd->depthLock);
     dd->depthImgs.erase(img);
     dd->colorImgs.erase(img);
@@ -1113,7 +1130,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImageView(VkDevice device, const VkIma
                                                     const VkAllocationCallbacks* a, VkImageView* view) {
   DeviceData* dd = Dev(device);
   VkResult r = dd->d.CreateImageView(device, ci, a, view);
-  if (r == VK_SUCCESS && dd->depthMode) {
+  if (r == VK_SUCCESS && dd->depthArmed) {
     std::lock_guard<std::mutex> l(dd->depthLock);
     if (dd->depthImgs.count(ci->image))
       dd->depthViews[*view] = {ci->image, ci->subresourceRange.baseMipLevel, ci->subresourceRange.baseArrayLayer};
@@ -1124,7 +1141,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImageView(VkDevice device, const VkIma
 }
 VKAPI_ATTR void VKAPI_CALL hook_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* a) {
   DeviceData* dd = Dev(device);
-  if (dd->depthMode && view) {
+  if (dd->depthArmed && view) {
     std::lock_guard<std::mutex> l(dd->depthLock);
     dd->depthViews.erase(view);
     dd->colorViews.erase(view);
@@ -2579,7 +2596,7 @@ bool CreateParamBuffer(DeviceData* dd) {
   if (dd->d.MapMemory(dd->device, dd->paramMem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
     const bool mono = dd->depthMode && !dd->hybrid;  // depth mode renders the game unshifted
     float init[5] = {mono ? 0.0f : EyeK(0), Cfg().convergence, (mono || EyeK(0) == 0) ? 0.0f : HudFactor(),
-                     dd->depthMode ? 1.0f : 0.0f, ScreenFixFactor()};
+                     dd->depthMode && !dd->replayHybrid ? 1.0f : 0.0f, ScreenFixFactor()};
     memset(map, 0, 4096);
     memcpy(map, init, sizeof(init));
     const uint32_t one = 1;  // replay_skip_shadows: draw the shadow passes (first eye)
@@ -2635,10 +2652,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice phys, const Vk
   bool wantStereo = Cfg().patchShaders && supported && apiOk;
   // depth mode: patched shaders store projection samples (vertex-stage stores) and the eyes are
   // built by compute shaders (SPIR-V 1.5: Vulkan 1.2)
-  const bool depthLike = Cfg().mode == 2 || Cfg().mode == 3;  // depth / hybrid
+  // (replay with replay_2d_frames = hybrid runs the same machinery for the frames it cannot repeat)
+  const bool depthLike = Cfg().mode == 2 || Cfg().mode == 3 || ReplayHybridCfg();  // depth / hybrid
   bool wantDepth = wantStereo && depthLike && vtxStores && api >= VK_API_VERSION_1_2;
   if (wantStereo && depthLike && !wantDepth)
-    Log(0, "%s mode needs Vulkan 1.2 and vertexPipelineStoresAndAtomics: using alternate", ModeName(Cfg().mode));
+    Log(0, Cfg().mode == 1 ? "replay_2d_frames = hybrid needs Vulkan 1.2 and vertexPipelineStoresAndAtomics: "
+                             "frames that cannot be replayed go as alternate L/R%s"
+                           : "%s mode needs Vulkan 1.2 and vertexPipelineStoresAndAtomics: using alternate",
+        Cfg().mode == 1 ? "" : ModeName(Cfg().mode));
 
   VkDeviceCreateInfo ci = *pci;
   std::vector<const char*> exts;
@@ -2912,7 +2933,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice phys, const Vk
 
   if (wantStereo) {
     dd->depthMode = wantDepth;
-    dd->hybrid = wantDepth && Cfg().mode == 3;
+    dd->hybrid = wantDepth && (Cfg().mode == 3 || Cfg().mode == 1);  // (replay: while switched to hybrid)
+    dd->replayHybrid = wantDepth && Cfg().mode == 1;
     dd->canCalib = wantDepth;
     dd->stereoShaders = CreateParamBuffer(dd);
     dd->ssOn = dd->ssWant && dd->stereoShaders && dd->paramMap;
@@ -2930,16 +2952,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice phys, const Vk
     if (dd->replay) dd->replaySince = Clock::now();
     if (!dd->stereoShaders) { Log(0, "failed to create stereo parameter buffer"); dd->depthMode = false; }
     if (dd->depthMode && !InitDepthMode(dd)) {
-      Log(0, "depth mode: setup failed, using alternate");
+      Log(0, dd->replayHybrid ? "replay_fallback = hybrid: depth setup failed, replay without the hybrid fallback"
+                              : "depth mode: setup failed, using alternate");
       dd->depthMode = false;
+      dd->replayHybrid = false;
+      dd->hybrid = false;
     }
+    dd->depthArmed = dd->depthMode;
+    if (dd->replayHybrid) dd->depthMode = false;  // (runs only while switched to hybrid)
   }
   Log(1, "device '%s' api %u.%u: shader stereo %s, mode %s, param @0x%llx", props.deviceName,
       VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), dd->stereoShaders ? "ON" : "OFF",
-      dd->hybrid ? "hybrid (alternate L/R frames, the other eye of each frame rebuilt from its depth)"
+      dd->hybrid && !dd->replayHybrid ? "hybrid (alternate L/R frames, the other eye of each frame rebuilt from its depth)"
       : dd->depthMode ? "depth (both eyes from each game frame + its depth buffer)"
-      : dd->replay ? "replay (both eyes every frame)"
-      : dd->warmupPending ? "replay (after a warm-up in alternate)" : "alternate (L/R frames)",
+      : dd->replay ? (dd->replayHybrid ? "replay (both eyes every frame; hybrid for a while when many frames "
+                                         "cannot be replayed)"
+                                       : "replay (both eyes every frame)")
+      : dd->warmupPending ? (dd->replayHybrid ? "replay (after a warm-up in alternate; hybrid for a while when many "
+                                                "frames cannot be replayed)"
+                                              : "replay (after a warm-up in alternate)")
+      : "alternate (L/R frames)",
       (unsigned long long)dd->paramAddr);
 
   if (!Cfg().passthrough) dd->watchdog = std::thread(WatchdogMain, dd);
@@ -3053,11 +3085,15 @@ void ReleaseHeldLocked(DeviceData* dd, VkQueue q) {
 
 // The app needs a held signal before the frame is complete: no replay for this frame.
 // caller holds dd->recLock (not the queue lock)
+inline uint64_t NowNs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
 void AbortReplayLocked(DeviceData* dd, const char* why) {
   if (!dd->recMono) {
     dd->recMono = true;
     ++dd->monoFrames;
     dd->lastAbortPresent = dd->presentCount.load();
+    dd->lastAbortNs = NowNs();
     const uint32_t fs = dd->frameSubmits.load();
     dd->subsAborted += fs;
     dd->cbsAborted += dd->recCbs.size();
@@ -3080,7 +3116,27 @@ void AbortReplayLocked(DeviceData* dd, const char* why) {
 
 bool HeldLocked(DeviceData* dd, VkSemaphore sem, uint64_t value) {
   auto it = dd->heldTimeline.find(sem);
-  return it != dd->heldTimeline.end() && value <= it->second;
+  if (it == dd->heldTimeline.end() || value > it->second) return false;
+  // (a value the semaphore has already reached, from an earlier frame, is not held)
+  uint64_t cur = 0;
+  if (dd->getSemValue && dd->getSemValue(dd->device, sem, &cur) == VK_SUCCESS && cur >= value) return false;
+  return true;
+}
+// the shadow semaphore of a held one, created on first use (caller holds recLock)
+VkSemaphore ShadowSemLocked(DeviceData* dd, VkSemaphore sem) {
+  auto& sh = dd->shadowSems[sem];
+  if (!sh.sem) {
+    VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci};
+    if (dd->d.CreateSemaphore(dd->device, &ci, nullptr, &sh.sem) != VK_SUCCESS) sh.sem = VK_NULL_HANDLE;
+  }
+  return sh.sem;
+}
+// a wait on a held value that our shadow semaphore will reach: wait for the shadow instead
+bool RedirectableLocked(DeviceData* dd, VkSemaphore sem, uint64_t value) {
+  auto it = dd->shadowSems.find(sem);
+  return it != dd->shadowSems.end() && it->second.sem && value <= it->second.max;
 }
 bool WaitsOnHeldLocked(DeviceData* dd, uint32_t n, const VkSubmitInfo* s) {
   if (dd->heldTimeline.empty()) return false;
@@ -3106,13 +3162,15 @@ bool RecordingQueue(DeviceData* dd, VkQueue q) {
   return dd->replay && q == dd->gfxQueue && dd->swapCount.load() > 0;
 }
 
-inline uint64_t NowNs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
-}
 // replay: a submission of the game (any queue)
 inline void NoteSubmitTime(DeviceData* dd) {
   const uint64_t now = NowNs(), prev = dd->lastSubmitNs.exchange(now);
   ++dd->frameSubmits;
+  // only pauses inside a frame: not across the present (the fps limiter / vsync wait) nor one
+  // that ended because a replay was given up (that pause was the block itself). Counting those
+  // made the usual pause grow after every skip until the quick block check never fired, and
+  // each later block cost 1.5 frames (EDF 6: acid spit and explosions)
+  if (dd->lastPresentNs.load() > prev || dd->lastAbortNs.load() > prev) return;
   if (prev && now > prev && now - prev > dd->frameMaxGapNs.load()) dd->frameMaxGapNs = now - prev;
 }
 // replay: the game's submissions not finished yet (caller holds recLock)
@@ -3158,9 +3216,50 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
     return dd->d.QueueSubmit(q, n, s, f);
   }
   std::unique_lock<std::mutex> rl(dd->recLock);
-  if (WaitsOnHeldLocked(dd, n, s))
-    AbortReplayLocked(dd, q == dd->gfxQueue ? "a submit waits on a held signal (same queue)"
-                                            : "a submit on another queue (async compute / transfer) waits on a held signal");
+  std::vector<VkSubmitInfo> rw;
+  std::vector<VkTimelineSemaphoreSubmitInfo> rwTl;
+  std::vector<std::vector<VkSemaphore>> rwSems;
+  if (WaitsOnHeldLocked(dd, n, s)) {
+    bool all = true;  // every held wait has a shadow, and the timeline info is easy to replace
+    for (uint32_t i = 0; i < n && all; ++i) {
+      const auto* tl = (const VkTimelineSemaphoreSubmitInfo*)s[i].pNext;
+      const bool tlFirst = tl && tl->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO && tl->pWaitSemaphoreValues;
+      for (uint32_t w = 0; w < s[i].waitSemaphoreCount; ++w) {
+        if (!tlFirst || w >= tl->waitSemaphoreValueCount) continue;
+        const uint64_t v = tl->pWaitSemaphoreValues[w];
+        if (HeldLocked(dd, s[i].pWaitSemaphores[w], v) && !RedirectableLocked(dd, s[i].pWaitSemaphores[w], v)) all = false;
+      }
+      bool anyHeld = false;
+      if (!tlFirst) {  // (a held wait we cannot rewrite)
+        const VkTimelineSemaphoreSubmitInfo* t2 = nullptr;
+        for (auto* p = (const VkBaseInStructure*)s[i].pNext; p; p = p->pNext)
+          if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) t2 = (const VkTimelineSemaphoreSubmitInfo*)p;
+        for (uint32_t w = 0; t2 && t2->pWaitSemaphoreValues && w < s[i].waitSemaphoreCount && w < t2->waitSemaphoreValueCount; ++w)
+          anyHeld |= HeldLocked(dd, s[i].pWaitSemaphores[w], t2->pWaitSemaphoreValues[w]);
+        if (anyHeld) all = false;
+      }
+    }
+    if (all) {
+      rw.assign(s, s + n);
+      rwTl.resize(n);
+      rwSems.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        const auto* tl = (const VkTimelineSemaphoreSubmitInfo*)s[i].pNext;
+        if (!tl || tl->sType != VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO || !tl->pWaitSemaphoreValues) continue;
+        rwSems[i].assign(s[i].pWaitSemaphores, s[i].pWaitSemaphores + s[i].waitSemaphoreCount);
+        for (uint32_t w = 0; w < s[i].waitSemaphoreCount && w < tl->waitSemaphoreValueCount; ++w)
+          if (HeldLocked(dd, rwSems[i][w], tl->pWaitSemaphoreValues[w])) {
+            rwSems[i][w] = dd->shadowSems[rwSems[i][w]].sem;
+            ++dd->waitsRedirected;
+          }
+        rw[i].pWaitSemaphores = rwSems[i].data();
+      }
+      s = rw.data();
+    } else {
+      AbortReplayLocked(dd, q == dd->gfxQueue ? "a submit waits on a held signal (same queue)"
+                                              : "a submit on another queue (async compute / transfer) waits on a held signal");
+    }
+  }
   for (uint32_t i = 0; i < n; ++i) {
     const VkTimelineSemaphoreSubmitInfo* tl = nullptr;
     for (auto* p = (const VkBaseInStructure*)s[i].pNext; p; p = p->pNext)
@@ -3199,6 +3298,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
           dd->recGroups.push_back({dd->recCbs.size(), {}, {}});
         dd->recGroups.back().sems.push_back(sem);
         dd->recGroups.back().vals.push_back(v);
+        if (VkSemaphore sh = ShadowSemLocked(dd, sem)) {  // (same value on our copy)
+          auto& m = dd->shadowSems[sem].max;
+          if (v > m) {
+            m = v;
+            sigs[i].push_back(sh);
+            vals[i].push_back(v);
+          }
+        }
       } else {
         sigs[i].push_back(sem);
         vals[i].push_back(v);
@@ -3235,9 +3342,33 @@ VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo
     return fn(q, n, s, f);
   }
   std::unique_lock<std::mutex> rl(dd->recLock);
-  if (WaitsOnHeldLocked(dd, n, s))
-    AbortReplayLocked(dd, q == dd->gfxQueue ? "a submit waits on a held signal (same queue)"
-                                            : "a submit on another queue (async compute / transfer) waits on a held signal");
+  std::vector<VkSubmitInfo2> rw;
+  std::vector<std::vector<VkSemaphoreSubmitInfo>> rwWaits;
+  if (WaitsOnHeldLocked(dd, n, s)) {
+    bool all = true;  // every held wait has a shadow that will reach it
+    for (uint32_t i = 0; i < n && all; ++i)
+      for (uint32_t w = 0; w < s[i].waitSemaphoreInfoCount; ++w) {
+        const auto& ws = s[i].pWaitSemaphoreInfos[w];
+        if (HeldLocked(dd, ws.semaphore, ws.value) && !RedirectableLocked(dd, ws.semaphore, ws.value)) all = false;
+      }
+    if (all) {
+      rw.assign(s, s + n);
+      rwWaits.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        rwWaits[i].assign(s[i].pWaitSemaphoreInfos, s[i].pWaitSemaphoreInfos + s[i].waitSemaphoreInfoCount);
+        for (auto& ws : rwWaits[i])
+          if (HeldLocked(dd, ws.semaphore, ws.value)) {
+            ws.semaphore = dd->shadowSems[ws.semaphore].sem;
+            ++dd->waitsRedirected;
+          }
+        rw[i].pWaitSemaphoreInfos = rwWaits[i].data();
+      }
+      s = rw.data();
+    } else {
+      AbortReplayLocked(dd, q == dd->gfxQueue ? "a submit waits on a held signal (same queue)"
+                                              : "a submit on another queue (async compute / transfer) waits on a held signal");
+    }
+  }
   for (uint32_t i = 0; i < n; ++i)
     for (uint32_t k = 0; k < s[i].signalSemaphoreInfoCount; ++k)
       if (IsTimeline(dd, s[i].pSignalSemaphoreInfos[k].semaphore)) {
@@ -3266,6 +3397,15 @@ VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo
           dd->recGroups.push_back({dd->recCbs.size(), {}, {}});
         dd->recGroups.back().sems.push_back(ss.semaphore);
         dd->recGroups.back().vals.push_back(ss.value);
+        if (VkSemaphore sh = ShadowSemLocked(dd, ss.semaphore)) {  // (same value on our copy)
+          auto& m = dd->shadowSems[ss.semaphore].max;
+          if (ss.value > m) {
+            m = ss.value;
+            VkSemaphoreSubmitInfo x = ss;
+            x.semaphore = sh;
+            sigs[i].push_back(x);
+          }
+        }
       } else {
         sigs[i].push_back(ss);
       }
@@ -3371,7 +3511,9 @@ VkResult WaitWithReplay(DeviceData* dd, uint64_t timeout, WaitFn waitFn, HeldFn 
       }
       lastCpu = cpu;
       lastCpuAt = t;
-      if (blocked && busy > 0.25) {
+      // (busy: give it a little longer, not the whole 1.5 frames: a readback block while the
+      // game's worker threads keep going looks busy too)
+      if (blocked && busy > 0.25 && stalled < std::max<uint64_t>(8000000ull, quiet * 3)) {
         blocked = false;
         ++dd->abortBusySpared;
       }
@@ -3455,6 +3597,11 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroySemaphore(VkDevice device, VkSemaphore se
     std::lock_guard<std::mutex> rl(dd->recLock);
     for (auto it = dd->inFlight.begin(); it != dd->inFlight.end();)
       it = it->first == sem ? dd->inFlight.erase(it) : it + 1;
+    auto sh = dd->shadowSems.find(sem);
+    if (sh != dd->shadowSems.end()) {
+      if (sh->second.sem) dd->d.DestroySemaphore(device, sh->second.sem, nullptr);
+      dd->shadowSems.erase(sh);
+    }
   }
   dd->d.DestroySemaphore(device, sem, a);
 }
@@ -3466,13 +3613,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_BeginCommandBuffer(VkCommandBuffer cb, const
     CbState(cb).st->ssCond = false;
   }
   if (dd->qcOk && Cfg().mode == 1) CbState(cb).st->qEnds.clear();
-  if (dd->depthMode) {  // a new recording: what params.flags holds when it runs is not known
+  if (dd->depthArmed) {  // a new recording: what params.flags holds when it runs is not known
     CbState(cb).st->flag = -1;
     CbState(cb).st->pending = false;
     if (bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) CbState(cb).st->draws = 0;  // (secondary)
-    return dd->d.BeginCommandBuffer(cb, bi);
+    if (!dd->replayHybrid) return dd->d.BeginCommandBuffer(cb, bi);  // (replay: below)
   }
-  if (!dd->replay && !dd->warmupPending) return dd->d.BeginCommandBuffer(cb, bi);
+  // (replay_fallback: also while in hybrid, the command buffers may be replayed once back in replay)
+  if (!dd->replay && !dd->warmupPending && !dd->replayHybrid) return dd->d.BeginCommandBuffer(cb, bi);
   VkCommandBufferBeginInfo b = *bi;  // the frame is submitted twice (also during the warm-up:
                                      // command buffers recorded then may be submitted in replay)
   b.flags &= ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -3717,7 +3865,7 @@ bool PatchCode(DeviceData* dd, const uint32_t* code, size_t words, uint32_t mode
         log.c_str());
     return true;
   }
-  PatchResult pr = PatchStereo(code, words, entry, model, dd->paramAddr, out, &log, dd->canCalib && dd->depthMode);
+  PatchResult pr = PatchStereo(code, words, entry, model, dd->paramAddr, out, &log, dd->canCalib && dd->depthArmed);
   if (pr == PatchResult::Patched) {
     uint32_t n = ++dd->patchedCount;
     Log(2, "patched shader #%u (model %u, %s)", n, model, log.c_str());
@@ -4554,7 +4702,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const Vk
   sc->vext = ci->imageExtent;
   dd->ssGameW = ci->imageExtent.width;
   dd->ssGameH = ci->imageExtent.height;
-  if (dd->depthMode) {
+  if (dd->depthArmed) {
     EnsureDepthBuffer(dd, sc->vext);
     // HUD separation: the copy of the scene without HUD (the game's back buffer, 4 bytes per pixel)
     VkDeviceSize snapNeed = VkDeviceSize(sc->vext.width) * sc->vext.height * 4;
@@ -4653,7 +4801,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const Vk
   sc->v.resize(count);
   for (auto& v : sc->v) {
     ok &= CreateImageMem(dd, ici, &v.image, &v.mem);
-    if (dd->depthMode && v.image) {
+    if (dd->depthArmed && v.image) {
       std::lock_guard<std::mutex> l(dd->depthLock);
       dd->presentedImgs.insert(v.image);
     }
@@ -4960,6 +5108,8 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
     std::string extra;
     if (sk) extra += ", " + std::to_string(sk) + " skipped";
     if (hp) extra += ", " + std::to_string(hp) + " as alternate L/R";
+    if (const uint32_t fs = dd->fallbackSwitches.exchange(0))
+      extra += ", switched to hybrid " + std::to_string(fs) + (fs == 1 ? " time" : " times");
     Log(1, "game %.1f fps -> %.1f stereo pairs/s [replay: %u frames 3D, %u frames 2D%s] | shaders %u | "
         "sep %.4f conv %.3f%s",
         sc->statFrames / el, pairs, rf, mf - std::min(mf, sk + hp + ha), extra.c_str(),
@@ -4976,12 +5126,13 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
       Log(1, "  replay: submissions per frame: %.1f in replayed frames; %.1f (max %u, %.1f command buffers) "
              "when a frame could not be; occlusion polls not ready %u, answered from the first eye %u, "
              "waited for %u (%.1f ms, %u too slow), slowed down %u, answered visible %u; game blocked: %u seen idle, "
-             "%u after 1.5 frames, %u times busy (not blocked); given up near DXVK's limit (%u) %u",
+             "%u after 1.5 frames, %u times busy (not blocked); given up near DXVK's limit (%u) %u; waits of other "
+             "submissions moved to a shadow semaphore %u; usual pause between submissions %.1f ms",
           rf ? double(dd->subsReplayed) / rf : 0.0, mf ? double(dd->subsAborted) / mf : 0.0, dd->subsAbortMax,
           mf ? double(dd->cbsAborted) / mf : 0.0, dd->occPolls.load(), dd->qcServed.load(), dd->qcWaited.load(),
           dd->qcWaitUs.load() / 1000.0, dd->qcWaitFail.load(), dd->qcThrottled.load(), dd->qcVisible.load(),
           dd->abortQuick.exchange(0), dd->abortLimit.exchange(0), dd->abortBusySpared.exchange(0), dd->queueCap,
-          dd->capAborts.exchange(0));
+          dd->capAborts.exchange(0), dd->waitsRedirected.exchange(0), dd->submitGapNs.load() / 1e6);
     }
     {
       dd->occPolls = 0;
@@ -5514,18 +5665,9 @@ void BufBarrier(DeviceData* dd, VkCommandBuffer cb, VkPipelineStageFlags src, Vk
   dd->d.CmdPipelineBarrier(cb, src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx, const VkSemaphore* waits,
-                      uint32_t waitCount) {
-  if (idx >= sc->v.size()) return VK_ERROR_OUT_OF_DATE_KHR;
-  VImage& vi = sc->v[idx];
-  const uint64_t frame = dd->frame;
-  int slot = AcquireWriteSlot(dd, sc);
-  {
-    std::lock_guard<std::mutex> l(sc->pm);
-    sc->writing = slot;
-  }
-  if (Cfg().zoom != sc->lastZoom) ComputeRects(sc);
-  const bool synth = EnsureSynth(dd, sc);
+// depth machinery, once per presented frame: projection fit, main depth class, stage counting;
+// returns the scene stages copied in this frame
+uint32_t DepthFrameStart(DeviceData* dd, uint64_t frame) {
   if (frame >= dd->lastFitFrame + 3 || !dd->proj[dd->lastCopyGroup & 3].ok) {
     FitProjection(dd);
     dd->lastFitFrame = frame;
@@ -5534,44 +5676,29 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
     UpdateMainDepthClass(dd);
     dd->lastClassFrame = frame;
   }
-  Capture cap;
-  if (dd->traceFrames.load() > 0 && --dd->traceFrames == 0) Log(1, "---- end of the pass trace");
-  if (BeginCapture(dd, sc, cap, frame)) {
-    dd->traceFrames = 2;
-    Log(1, "---- pass trace of the next frame (Ctrl+Shift+F11):");
-  }
-  if (dd->traceFrames.load() > 0 && dd->paramMap) {
-    volatile uint32_t* st = (volatile uint32_t*)((char*)dd->paramMap + kStatsOffset);
-    Log(1, "  HUD separation, last frame: %u samples, equal to copy 0/1/2: %u %u %u, copy equal to an earlier "
-           "frame: %u %u %u", st[11], st[8], st[9], st[10], st[12], st[13], st[14]);
-  }
   const uint64_t sfa = dd->stageFrameAt.load();
   if (sfa == UINT64_MAX || frame > sfa + 10) {  // (unless the passes tell where frames begin)
     dd->calibGroup = 0;  // the next frame's scene stages count from 0
     std::lock_guard<std::mutex> l(dd->depthLock);
     for (auto& im : dd->stageImg) im = VK_NULL_HANDLE;
   }
-  const uint32_t copied = dd->copiedStages.exchange(0);
+  return dd->copiedStages.exchange(0);
+}
 
-  dd->stage = "present(depth): waiting for previous copy";
-  dd->d.WaitForFences(dd->device, 1, &vi.fence, VK_TRUE, UINT64_MAX);
-  dd->d.ResetFences(dd->device, 1, &vi.fence);
-  dd->stage = "present(depth): recording";
-  VkCommandBuffer cb = vi.cmd;
-  dd->d.ResetCommandBuffer(cb, 0);
-  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  dd->d.BeginCommandBuffer(cb, &bi);
+// The two eyes of one game image built from its depth (depth / hybrid mode, and the frames replay
+// could not repeat with replay_2d_frames = hybrid). img is in TRANSFER_SRC_OPTIMAL. hyb: img is the
+// real image of realEye and only the other eye is rebuilt (else both, from an unshifted image).
+void RecordSynth(DeviceData* dd, Swapchain* sc, VkCommandBuffer cb, VkImage img, int slot, uint64_t frame,
+                 uint32_t copied, bool synth, bool hyb, int realEye) {
   const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT,
                              CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-  Barrier(dd, cb, vi.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL,
-          VK_ACCESS_MEMORY_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
+  (void)ALL;
   // the scene's depth must come from THIS frame: menus and loading screens draw no 3D scene, and
   // the depth of the last one would warp them
   const uint64_t lastDepth = dd->lastDepthFrame.load();
   const bool fresh = lastDepth != UINT64_MAX && lastDepth + 1 >= frame;
   // hybrid: this frame was rendered for one eye (as in alternate); the other eye is rebuilt from it
-  const int realEye = int(frame & 1), otherEye = 1 - realEye;
+  const int otherEye = 1 - realEye;
   if (synth) {
     const uint32_t W = sc->vext.width, H = sc->vext.height;
     const VkDeviceSize px = VkDeviceSize(W) * H * 4;
@@ -5582,7 +5709,7 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
     VkBufferImageCopy r{};
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.imageExtent = {W, H, 1};
-    dd->d.CmdCopyImageToBuffer(cb, vi.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->work, 1, &r);
+    dd->d.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->work, 1, &r);
     dd->d.CmdFillBuffer(cb, sc->work, px, px * 2, 0);
     SynthPC pc{};
     pc.color = sc->workAddr;
@@ -5703,8 +5830,8 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
     pc.b = on ? 1.0f : 0.0f;  // 0: no depth this frame, both eyes = the game image
     pc.kL = EyeK(0);
     pc.kR = EyeK(1);
-    if (dd->hybrid) {  // shifts relative to the eye the image was rendered for
-      float kReal = EyeK(frame);
+    if (hyb) {  // shifts relative to the eye the image was rendered for
+      float kReal = EyeK(uint64_t(realEye));
       pc.kL -= kReal;
       pc.kR -= kReal;
       pc.hyb = (sc->prevValid[otherEye] ? 1u : 0u) | (sc->prevValid[realEye] ? 2u : 0u) | (uint32_t(realEye) << 4);
@@ -5712,10 +5839,10 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
     pc.conv = Cfg().convergence;
     // (hybrid: from one eye to the other; objects very close to the camera need big shifts, and a
     // clamped shift would not match the real eye: they would tremble)
-    pc.maxShift = float(W) * (dd->hybrid ? 0.5f : 0.1f);
+    pc.maxShift = float(W) * (hyb ? 0.5f : 0.1f);
     static const bool show = getenv("NV3D_DEPTH_SHOW") && getenv("NV3D_DEPTH_SHOW")[0] == '1';
     if (show) pc.maxShift = -1.0f;  // debug: show the captured depth
-    const bool compute = !dd->hybrid || on || show;
+    const bool compute = !hyb || on || show;
     if (compute && (pc.snapFlags & 1u) && dd->paramBuf) {
       dd->d.CmdFillBuffer(cb, dd->paramBuf, kStatsOffset + 32, 32, 0);  // this frame's match counters
       std::lock_guard<std::mutex> l(dd->depthLock);
@@ -5757,17 +5884,17 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
               VK_ACCESS_TRANSFER_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
       WriteEye(dd, sc, cb, sc->synth[e], slot, e);
     };
-    if (!dd->hybrid) {
+    if (!hyb) {
       for (int e = 0; e < 2; ++e) writeFromBuf(e, px * 3 + px * VkDeviceSize(e));
     } else {
       // the real eye is the game image itself
-      WriteEye(dd, sc, cb, vi.image, slot, realEye);
+      WriteEye(dd, sc, cb, img, slot, realEye);
       if (on || show)
         writeFromBuf(otherEye, px * 3 + px * VkDeviceSize(otherEye));    // rebuilt from this frame's depth
       else if (sc->prevValid[otherEye])
         writeFromBuf(otherEye, px * 5 + px * VkDeviceSize(otherEye));    // no 3D scene: plain alternate
       else
-        WriteEye(dd, sc, cb, vi.image, slot, otherEye);
+        WriteEye(dd, sc, cb, img, slot, otherEye);
       // keep this real image for the next frames (holes of this eye, menus)
       BufBarrier(dd, cb, XFER | CS, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, XFER,
                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -5776,9 +5903,97 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
       sc->prevValid[realEye] = true;
     }
   } else {
-    WriteEye(dd, sc, cb, vi.image, slot, 0);
-    WriteEye(dd, sc, cb, vi.image, slot, 1);
+    WriteEye(dd, sc, cb, img, slot, 0);
+    WriteEye(dd, sc, cb, img, slot, 1);
   }
+}
+
+// replay_fallback = hybrid. Where many frames cannot be replayed (the game reads the GPU in the
+// middle of them: EDF 6's acid and explosions), replay keeps stopping and the frame rate drops.
+// Hybrid mode never holds anything back (one real eye per frame, the other rebuilt from its
+// depth), so the game keeps its frame rate there: switch to it for a while, then try replay
+// again (and stay longer each time replay fails again soon after coming back).
+// Caller holds recLock; called at the end of a replay present.
+void MaybeReplayToHybridLocked(DeviceData* dd, Swapchain* sc, bool failed) {
+  dd->failBits = (dd->failBits << 1) | (failed ? 1u : 0u);
+  if (!dd->replayHybrid || Cfg().replayFallback != 1 || !Cfg().stereo || sc->halfSlot >= 0) return;
+  const int n = __builtin_popcountll(dd->failBits & ((1ull << 60) - 1));
+  if (n < Cfg().replayFallbackFails) return;
+  const auto now = Clock::now();
+  const double since = dd->replayBackAt == Clock::time_point{}
+                           ? 1e9 : std::chrono::duration<double>(now - dd->replayBackAt).count();
+  if (dd->fallbackSecs <= 0 || since > 60) dd->fallbackSecs = Cfg().replayFallbackSecs;
+  else if (since < 10) dd->fallbackSecs = std::min(dd->fallbackSecs * 2, 60.0);
+  dd->hybridUntil = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(dd->fallbackSecs));
+  dd->recCbs.clear();
+  dd->recGroups.clear();
+  if (dd->gfxQueue) {
+    std::lock_guard<std::mutex> l(GetQueueInfo(dd, dd->gfxQueue)->m);
+    ReleaseHeldLocked(dd, dd->gfxQueue);
+  }
+  dd->replay = false;
+  dd->recMono = false;
+  dd->failBits = 0;
+  if (dd->frame & 1) ++dd->frame;  // hybrid: even frames are the left eye (what the shaders hold now)
+  sc->prevValid[0] = sc->prevValid[1] = false;  // (the last real eyes kept there are old)
+  dd->depthMode = true;
+  ++dd->fallbackSwitches;
+  Log(1, "replay: %d of the last 60 frames could not be replayed: hybrid mode for %.0f s", n, dd->fallbackSecs);
+}
+// back to replay once the stay in hybrid is over, at a frame drawn for the left eye
+void MaybeHybridToReplay(DeviceData* dd) {
+  if (!dd->replayHybrid || dd->replay) return;
+  if (Cfg().replayFallback == 1 && Clock::now() < dd->hybridUntil) return;
+  if (dd->frame & 1) return;  // (the next frame is a right eye)
+  std::lock_guard<std::mutex> rl(dd->recLock);
+  dd->depthMode = false;
+  dd->recCbs.clear();
+  dd->recGroups.clear();
+  dd->recMono = false;
+  dd->failBits = 0;
+  dd->replay = true;
+  dd->replayBackAt = dd->replaySince = Clock::now();
+  Log(1, "replay: back from hybrid mode");
+}
+
+VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx, const VkSemaphore* waits,
+                      uint32_t waitCount) {
+  if (idx >= sc->v.size()) return VK_ERROR_OUT_OF_DATE_KHR;
+  VImage& vi = sc->v[idx];
+  const uint64_t frame = dd->frame;
+  int slot = AcquireWriteSlot(dd, sc);
+  {
+    std::lock_guard<std::mutex> l(sc->pm);
+    sc->writing = slot;
+  }
+  if (Cfg().zoom != sc->lastZoom) ComputeRects(sc);
+  const bool synth = EnsureSynth(dd, sc);
+  Capture cap;
+  if (dd->traceFrames.load() > 0 && --dd->traceFrames == 0) Log(1, "---- end of the pass trace");
+  if (BeginCapture(dd, sc, cap, frame)) {
+    dd->traceFrames = 2;
+    Log(1, "---- pass trace of the next frame (Ctrl+Shift+F11):");
+  }
+  if (dd->traceFrames.load() > 0 && dd->paramMap) {
+    volatile uint32_t* st = (volatile uint32_t*)((char*)dd->paramMap + kStatsOffset);
+    Log(1, "  HUD separation, last frame: %u samples, equal to copy 0/1/2: %u %u %u, copy equal to an earlier "
+           "frame: %u %u %u", st[11], st[8], st[9], st[10], st[12], st[13], st[14]);
+  }
+  const uint32_t copied = DepthFrameStart(dd, frame);
+
+  dd->stage = "present(depth): waiting for previous copy";
+  dd->d.WaitForFences(dd->device, 1, &vi.fence, VK_TRUE, UINT64_MAX);
+  dd->d.ResetFences(dd->device, 1, &vi.fence);
+  dd->stage = "present(depth): recording";
+  VkCommandBuffer cb = vi.cmd;
+  dd->d.ResetCommandBuffer(cb, 0);
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  dd->d.BeginCommandBuffer(cb, &bi);
+  const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  Barrier(dd, cb, vi.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL,
+          VK_ACCESS_MEMORY_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
+  RecordSynth(dd, sc, cb, vi.image, slot, frame, copied, synth, dd->hybrid, int(frame & 1));
   if (cap.on) {
     CopyToBuf(dd, cb, vi.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->vext, cap.game);
     RecordCapture(dd, sc, cb, cap, slot);
@@ -5817,6 +6032,7 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
   StreamPair(dd, sc, subQueue, slot);
   FinishCapture(dd, sc, cap, vi.fence, frame);
   dd->frame = frame + 1;
+  MaybeHybridToReplay(dd);  // replay_fallback = hybrid
   LogStats(dd, sc, false);
   return VK_SUCCESS;
 }
@@ -6024,6 +6240,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
     FreeHostBuf(dd, det);
   }
   ++dd->frame;
+  MaybeReplayToHybridLocked(dd, sc, !doReplay && !rightHalf);  // replay_fallback = hybrid
   LogStats(dd, sc, true);
   return VK_SUCCESS;
 }
@@ -6139,7 +6356,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueuePresentKHR(VkQueue queue, const VkPrese
 VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImageSS(VkDevice device, const VkImageCreateInfo* ci,
                                                   const VkAllocationCallbacks* a, VkImage* img) {
   DeviceData* dd = Dev(device);
-  VkResult r = dd->d.CreateImage(device, ci, a, img);
+  VkResult r = ReplayHybridCfg() ? hook_CreateImage(device, ci, a, img) : dd->d.CreateImage(device, ci, a, img);
   if (r == VK_SUCCESS && dd->ssOn && IsDepthFormat(ci->format) && ci->imageType == VK_IMAGE_TYPE_2D &&
       (ci->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && ci->samples == VK_SAMPLE_COUNT_1_BIT) {
     std::lock_guard<std::mutex> l(dd->ssLock);
@@ -6156,12 +6373,13 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroyImageSS(VkDevice device, VkImage img, con
     dd->ssUsed.erase(img);
     dd->ssLayout.erase(img);
   }
-  dd->d.DestroyImage(device, img, a);
+  if (ReplayHybridCfg()) hook_DestroyImage(device, img, a);
+  else dd->d.DestroyImage(device, img, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL hook_CreateImageViewSS(VkDevice device, const VkImageViewCreateInfo* ci,
                                                       const VkAllocationCallbacks* a, VkImageView* view) {
   DeviceData* dd = Dev(device);
-  VkResult r = dd->d.CreateImageView(device, ci, a, view);
+  VkResult r = ReplayHybridCfg() ? hook_CreateImageView(device, ci, a, view) : dd->d.CreateImageView(device, ci, a, view);
   if (r == VK_SUCCESS) {
     std::lock_guard<std::mutex> l(dd->ssLock);
     if (dd->ssImgs.count(ci->image))
@@ -6175,7 +6393,8 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroyImageViewSS(VkDevice device, VkImageView 
     std::lock_guard<std::mutex> l(dd->ssLock);
     dd->ssViews.erase(view);
   }
-  dd->d.DestroyImageView(device, view, a);
+  if (ReplayHybridCfg()) hook_DestroyImageView(device, view, a);
+  else dd->d.DestroyImageView(device, view, a);
 }
 
 // begins the pass (maybe as a conditional shadow pass)
@@ -6184,7 +6403,8 @@ void BeginRenderingSS(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri, b
   CbDepth& st = *t.st;
   if (dd->screenFix) NoteScenePass(dd, ri);
   auto begin = [&](const VkRenderingInfo* r) {
-    (khr && dd->d.CmdBeginRenderingKHR ? dd->d.CmdBeginRenderingKHR : dd->d.CmdBeginRendering)(cb, r);
+    if (ReplayHybridCfg()) (khr ? hook_CmdBeginRenderingKHR : hook_CmdBeginRendering)(cb, r);  // (depth hooks)
+    else (khr && dd->d.CmdBeginRenderingKHR ? dd->d.CmdBeginRenderingKHR : dd->d.CmdBeginRendering)(cb, r);
   };
   st.ssCond = false;
   const VkRenderingAttachmentInfo* da = ri->pDepthAttachment;
@@ -6289,7 +6509,8 @@ void EndRenderingSS(TlsCb& t, VkCommandBuffer cb, bool khr) {
     t.dd->ssEndCond(cb);
     t.st->ssCond = false;
   }
-  (khr && t.dd->d.CmdEndRenderingKHR ? t.dd->d.CmdEndRenderingKHR : t.dd->d.CmdEndRendering)(cb);
+  if (ReplayHybridCfg()) (khr ? hook_CmdEndRenderingKHR : hook_CmdEndRendering)(cb);  // (depth hooks)
+  else (khr && t.dd->d.CmdEndRenderingKHR ? t.dd->d.CmdEndRenderingKHR : t.dd->d.CmdEndRendering)(cb);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdBeginRenderingSS(VkCommandBuffer cb, const VkRenderingInfo* ri) {
   BeginRenderingSS(CbState(cb), cb, ri, false);
@@ -6329,7 +6550,8 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdPipelineBarrierSS(VkCommandBuffer cb, VkPipel
       v[i].oldLayout = old;
     }
   }
-  dd->d.CmdPipelineBarrier(cb, src, dst, dep, mc, mb, bc, bb, ic, v.empty() ? ib : v.data());
+  (ReplayHybridCfg() ? hook_CmdPipelineBarrier : dd->d.CmdPipelineBarrier)(cb, src, dst, dep, mc, mb, bc, bb, ic,
+                                                                         v.empty() ? ib : v.data());
 }
 void Barrier2SS(VkCommandBuffer cb, const VkDependencyInfo* di, bool khr) {
   DeviceData* dd = Dev(cb);
@@ -6350,7 +6572,8 @@ void Barrier2SS(VkCommandBuffer cb, const VkDependencyInfo* di, bool khr) {
   }
   auto fn = khr ? (dd->d.CmdPipelineBarrier2KHR ? dd->d.CmdPipelineBarrier2KHR : dd->d.CmdPipelineBarrier2)
                 : (dd->d.CmdPipelineBarrier2 ? dd->d.CmdPipelineBarrier2 : dd->d.CmdPipelineBarrier2KHR);
-  fn(cb, di);
+  if (ReplayHybridCfg()) (khr ? hook_CmdPipelineBarrier2KHR : hook_CmdPipelineBarrier2)(cb, di);  // (depth hooks)
+  else fn(cb, di);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdPipelineBarrier2SS(VkCommandBuffer cb, const VkDependencyInfo* di) {
   Barrier2SS(cb, di, false);
@@ -6378,7 +6601,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdCopyImageSS(VkCommandBuffer cb, VkImage src, 
                                                VkImageLayout dl, uint32_t n, const VkImageCopy* r) {
   DeviceData* dd = Dev(cb);
   MarkBadSS(dd, dst, "a copy");
-  dd->d.CmdCopyImage(cb, src, sl, dst, dl, n, r);
+  (ReplayHybridCfg() ? hook_CmdCopyImage : dd->d.CmdCopyImage)(cb, src, sl, dst, dl, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdCopyBufferToImageSS(VkCommandBuffer cb, VkBuffer src, VkImage dst,
                                                        VkImageLayout dl, uint32_t n, const VkBufferImageCopy* r) {
@@ -6413,9 +6636,9 @@ PFN_vkVoidFunction DeviceHook(const char* name) {
   if (Cfg().mode == 1) {                 // replay mode needs to see waits and command buffer setup
     REPLAY_HOOKS(CHECK)
   }
-  if (Cfg().mode == 2 || Cfg().mode == 3) {  // depth / hybrid: finds and copies the scene's depth buffer
-    DEPTH_HOOKS(CHECK)
-  }
+  // depth / hybrid (and replay_2d_frames = hybrid): finds and copies the scene's depth buffer.
+  // With replay_skip_shadows its hooks of the same functions call these ones (chained)
+  const bool depthHooks = Cfg().mode == 2 || Cfg().mode == 3 || ReplayHybridCfg();
   if (Cfg().mode == 1 && Cfg().replaySkipShadows) {  // replay: the second eye skips the shadow passes
 #define CHECK_SS(n) if (!strcmp(name, "vk" #n)) return (PFN_vkVoidFunction)&hook_##n##SS;
     CHECK_SS(CreateImage) CHECK_SS(DestroyImage) CHECK_SS(CreateImageView) CHECK_SS(DestroyImageView)
@@ -6424,11 +6647,14 @@ PFN_vkVoidFunction DeviceHook(const char* name) {
     CHECK_SS(CmdClearDepthStencilImage) CHECK_SS(CmdCopyImage) CHECK_SS(CmdCopyBufferToImage)
 #undef CHECK_SS
   }
-  if (Cfg().traceReadback && Cfg().mode != 2 && Cfg().mode != 3) {
+  if (depthHooks) {
+    DEPTH_HOOKS(CHECK)
+  }
+  if (Cfg().traceReadback && !depthHooks) {
     CHECK(CreateImage) CHECK(CmdCopyImageToBuffer) CHECK(CmdCopyImageToBuffer2) CHECK(CmdCopyImageToBuffer2KHR)
     CHECK(CmdCopyImage)
   }
-  if (Cfg().mode != 2 && Cfg().mode != 3 && Cfg().fixShadows) {  // scene viewport width (SvPosition correction)
+  if (!depthHooks && Cfg().fixShadows) {  // scene viewport width (SvPosition correction)
 #define CHECK_SF(n) if (!strcmp(name, "vk" #n)) return (PFN_vkVoidFunction)&hook_##n##SF;
     CHECK_SF(CmdBeginRendering) CHECK_SF(CmdBeginRenderingKHR) CHECK_SF(CmdSetViewport)
     CHECK_SF(CmdSetViewportWithCount) CHECK_SF(CmdSetViewportWithCountEXT)

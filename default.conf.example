@@ -42,12 +42,20 @@ auto_switch = 0
 replay_skip_shadows = 0
 
 # Con mode = replay: que hacer con un fotograma que no se puede repetir para el otro ojo:
-#  alternate = da el ojo izquierdo y el siguiente fotograma el derecho (ese par como en alternate);
+#  alternate = (por defecto) da el ojo izquierdo y el siguiente fotograma el derecho (ese par como en alternate);
 #              el siguiente vuelve a replay. Nunca 2D ni congelado
 #  skip      = omitirlo (sigue en pantalla el ultimo par 3D; puede congelarse si fallan muchos)
 #  hold_eye  = conservar el ojo derecho del par anterior (un fotograma mas viejo)
 #  2d        = mostrarlo plano
 replay_2d_frames = alternate
+
+# Con mode = replay: si fallan muchos fotogramas seguidos (bajan los fps), pasar un rato al modo
+# hybrid (mantiene los fps) y luego volver a replay. hybrid / off
+replay_fallback = hybrid
+# cuantos de los ultimos 60 fotogramas tienen que fallar para pasar a hybrid
+replay_fallback_frames = 8
+# segundos en hybrid la primera vez (el doble si replay vuelve a fallar enseguida, hasta 60)
+replay_fallback_seconds = 5
 
 # El juego espera a la pantalla (como vsync): no dibuja pares que nunca se verian. (1/0)
 game_sync = 1
