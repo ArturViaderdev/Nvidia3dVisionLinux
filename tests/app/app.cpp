@@ -513,10 +513,18 @@ int main(int argc, char** argv) {
       vkCmdSetViewport(cb, 0, 1, &vpx); vkCmdSetScissor(cb, 0, 1, &scx);
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pScene);
       static const bool mv = getenv("APP_MOVE") && getenv("APP_MOVE")[0] == '1';
+      static const bool skyx = getenv("APP_SKY") && getenv("APP_SKY")[0] == '1';
       for (int d = 0; d < 8; ++d) {
         if (occ) vkCmdBeginQuery(cb, occPool, (f & 1) * 8 + d, 0);
-        vkCmdDraw(cb, 24, 32, 0, d * 32 + (mv ? f * 256 : 0));
+        vkCmdDraw(cb, skyx ? 6 : 24, 32, 0, d * 32 + (mv ? f * 256 : 0));
         if (occ) vkCmdEndQuery(cb, occPool, (f & 1) * 8 + d);
+      }
+      if (skyx) {  // APP_SKY=1: the wall leaves no depth (a sky), then the quads
+        VkClearAttachment cla{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
+        cla.clearValue.depthStencil = {1.0f, 0};
+        VkClearRect cr{{{0, 0}, ext}, 0, 1};
+        vkCmdClearAttachments(cb, 1, &cla, 1, &cr);
+        for (int d = 0; d < 8; ++d) vkCmdDraw(cb, 18, 32, 6, d * 32 + (mv ? f * 256 : 0));
       }
       vkCmdEndRendering(cb);
       // 2. composite into the back buffer, HUD on top in the same pass
@@ -687,10 +695,23 @@ int main(int argc, char** argv) {
     const bool menu = menuAt >= 0 && f >= menuAt;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pScene);
     static const bool moving = getenv("APP_MOVE") && getenv("APP_MOVE")[0] == '1';
-    for (int d = 0; d < (menu ? 0 : depth ? 8 : 1); ++d) {
+    static const bool sky = getenv("APP_SKY") && getenv("APP_SKY")[0] == '1' && !stages && stagesMode != 3;
+    // APP_MENU3D=1: the menu has a few 3D-shifted elements (2 draws: no 3D scene, like EDF 6's title)
+    static const bool menu3d = getenv("APP_MENU3D") && getenv("APP_MENU3D")[0] == '1';
+    for (int d = 0; d < (menu ? (menu3d ? 2 : 0) : depth ? 8 : 1); ++d) {
       if (stagesMode == 3) vkCmdDraw(cb, 6, 32, 18, d * 32 + (moving ? f * 256 : 0));  // A again: the blue quad
       else if (stages) vkCmdDraw(cb, 18, 32, 6, d * 32 + (moving ? f * 256 : 0));  // near stage: only the quads
+      else if (sky && depth) vkCmdDraw(cb, 6, 32, 0, d * 32 + (moving ? f * 256 : 0));  // the wall first
       else vkCmdDraw(cb, depth ? 24 : 18, depth ? 32 : 1, 0, depth ? d * 32 + (moving ? f * 256 : 0) : 0);
+    }
+    // APP_SKY=1 (with APP_DEPTH): the wall leaves no depth (cleared after it, like a sky drawn
+    // without depth), then the three quads
+    if (sky && depth && !menu && !stages && stagesMode != 3) {
+      VkClearAttachment cla{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
+      cla.clearValue.depthStencil = {1.0f, 0};
+      VkClearRect cr{{{0, 0}, unity ? sext : ext}, 0, 1};
+      vkCmdClearAttachments(cb, 1, &cla, 1, &cr);
+      for (int d = 0; d < 8; ++d) vkCmdDraw(cb, 18, 32, 6, d * 32 + (moving ? f * 256 : 0));
     }
     if (unity) {
       vkCmdEndRendering(cb);

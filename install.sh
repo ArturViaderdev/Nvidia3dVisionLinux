@@ -39,12 +39,22 @@ chmod +x "$HOME/.local/bin/3dvision-run" "$HOME/.local/bin/3dvision-recorder" "$
 echo "  lanzador -> $HOME/.local/bin/3dvision-run"
 echo "  herramienta del emisor -> $HOME/.local/bin/3dvision-tool"
 
+# perfiles predeterminados de juegos (profiles/): se renuevan en cada instalación; tu perfil propio
+# (~/.config/3dvision/<juego>.conf) manda sobre ellos
+install_profiles() {   # $1 = carpeta de configuración
+  ls profiles/*.conf >/dev/null 2>&1 || return 0
+  mkdir -p "$1/defaults"
+  cp profiles/*.conf "$1/defaults/"
+}
+
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/3dvision"
 mkdir -p "$CFG"
 [ -f "$CFG/default.conf" ] || cp default.conf.example "$CFG/default.conf"
+install_profiles "$CFG"
 if [ -d "$FP" ]; then
   mkdir -p "$FP/config/3dvision"
   [ -f "$FP/config/3dvision/default.conf" ] || cp default.conf.example "$FP/config/3dvision/default.conf"
+  install_profiles "$FP/config/3dvision"
   [ -f "$CFG/nvstusb.fw" ] && cp "$CFG/nvstusb.fw" "$FP/config/3dvision/" || true
 fi
 

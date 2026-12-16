@@ -49,13 +49,14 @@ replay_skip_shadows = 0
 #  2d        = mostrarlo plano
 replay_2d_frames = alternate
 
-# Con mode = replay: si fallan muchos fotogramas seguidos (bajan los fps), pasar un rato al modo
-# hybrid (mantiene los fps) y luego volver a replay. hybrid / off
+# Con mode = replay: cuando un fotograma no se puede repetir, pasar al modo hybrid (mantiene los fps)
+# y volver a replay en cuanto deja de fallar. hybrid / off
 replay_fallback = hybrid
 # cuantos de los ultimos 60 fotogramas tienen que fallar para pasar a hybrid
-replay_fallback_frames = 8
-# segundos en hybrid la primera vez (el doble si replay vuelve a fallar enseguida, hasta 60)
-replay_fallback_seconds = 5
+replay_fallback_frames = 1
+# fotogramas en hybrid antes de volver a replay (siempre los mismos; 1 = enseguida, pero donde falla
+# seguido cambia varias veces por segundo y se notan las nubes y los menus)
+replay_fallback_clean = 60
 
 # El juego espera a la pantalla (como vsync): no dibuja pares que nunca se verian. (1/0)
 game_sync = 1
@@ -135,13 +136,25 @@ hud_separation = 0
 # Ctrl+Shift+Bloq Despl: desactivada -> auto -> 1 ... 6 -> desactivada
 hud_split = auto
 
-# hybrid: pantallas sin escena 3D (titulo, menus, cargas) sin desplazamiento estereo (1), para juegos cuyos
-# menus 2D quedan muy por detras de la pantalla (EDF 6). 0 = como el resto (por defecto)
+# hybrid (y replay con replay_fallback = hybrid): pantallas sin escena 3D (titulo, menus, cargas) sin
+# desplazamiento estereo (1), para juegos cuyos menus 2D quedan muy por detras de la pantalla o se ven
+# dobles (EDF 6). 0 = como el resto (por defecto)
 flat_menus = 0
 
 # depth / hybrid: donde varias etapas de la escena tienen profundidad gana la ultima (latest, por defecto)
 # o la mas cercana (nearest: capas lejanas dibujadas despues de la escena principal, EDF 6)
 depth_layers = latest
+
+# Cielo dibujado por un compute shader desde la direccion de cada pixel (cube map: cielo y nubes de EDF 6)
+# o en el plano lejano (cupula pegada a la camara o capa plana de pantalla completa):
+# 1 = infinitamente lejos en todos los modos (si no queda cerca de la pantalla en replay/alternate y cambia
+# de profundidad al pasar a hybrid). 0 = sin tratamiento especial (por defecto)
+sky_far = 0
+
+# Con hud_separation: lo dibujado en perspectiva sobre la escena terminada y por detras del plano de la
+# pantalla conserva su profundidad (1); el HUD sigue plano. Para juegos que dibujan nubes o efectos
+# lejanos despues de la escena, en el back buffer (EDF 6). 0 = todo lo de despues de la escena, plano
+hud_3d = 0
 
 # Consultas de oclusion (luces / destellos encendidos en un solo ojo, p. ej. Serious Sam Fusion):
 # visible = todas dicen "visible" (las dos imagenes tienen la luz); normal = como las da la GPU

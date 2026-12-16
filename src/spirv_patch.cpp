@@ -24,7 +24,7 @@ enum : uint32_t {
   OpCompositeExtract = 81, OpCompositeInsert = 82, OpConvertFToU = 109, OpUConvert = 113, OpConvertUToPtr = 120,
   OpBitcast = 124, OpIAdd = 128, OpISub = 130,
   OpFAdd = 129, OpFSub = 131, OpIMul = 132, OpFMul = 133, OpLogicalAnd = 167, OpSelect = 169, OpIEqual = 170,
-  OpFOrdNotEqual = 182, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186,
+  OpFOrdNotEqual = 182, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186, OpFOrdGreaterThanEqual = 190,
   OpShiftRightLogical = 194, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198,
   OpBitwiseAnd = 199,
   OpEmitVertex = 218, OpEmitStreamVertex = 220,
@@ -248,7 +248,7 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
   // projection samples: only at OpReturn sites (splitting a geometry shader's block around
   // OpEmitVertex could break structured control flow)
   if (isGeometry) calib = false;
-  uint32_t idC3 = fresh(), idHalf = fresh(), idMHalf = fresh(), idZeroF = fresh();
+  uint32_t idC3 = fresh(), idHalf = fresh(), idMHalf = fresh(), idZeroF = fresh(), idC6 = fresh(), idFarZ = fresh(), idC7 = fresh();
   uint32_t idPtrU64 = 0, idK63 = 0, idK6 = 0, idK255 = 0, idK3 = 0, idK32 = 0, idOff64 = 0, idK7 = 0, idK18 = 0,
            idK26 = 0, idKMul = 0;
   if (calib) {
@@ -283,13 +283,18 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
       Emit(out, OpMemberDecorate, {idStruct, 1, DecOffset, 4});
       Emit(out, OpMemberDecorate, {idStruct, 2, DecOffset, 8});
       Emit(out, OpMemberDecorate, {idStruct, 3, DecOffset, 12});
+      Emit(out, OpMemberDecorate, {idStruct, 4, DecOffset, 16});
+      Emit(out, OpMemberDecorate, {idStruct, 5, DecOffset, 20});
+      Emit(out, OpMemberDecorate, {idStruct, 6, DecOffset, 24});
+      Emit(out, OpMemberDecorate, {idStruct, 7, DecOffset, 28});
     }
 
     if (ii == firstFunctionIdx) {
       if (addBool) Emit(out, OpTypeBool, {idBool});
       if (addU32) Emit(out, OpTypeInt, {idU32, 32, 0});
       if (addU64) Emit(out, OpTypeInt, {idU64, 64, 0});
-      Emit(out, OpTypeStruct, {idStruct, floatType, floatType, floatType, floatType});
+      Emit(out, OpTypeStruct, {idStruct, floatType, floatType, floatType, floatType, floatType, floatType, floatType,
+                               floatType});
       Emit(out, OpTypePointer, {idPtrStruct, StoragePhysicalStorageBuffer, idStruct});
       Emit(out, OpTypePointer, {idPtrFloat, StoragePhysicalStorageBuffer, floatType});
       if (idPtrOutVec4) Emit(out, OpTypePointer, {idPtrOutVec4, StorageOutput, vec4Type});
@@ -305,6 +310,9 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
       Emit(out, OpConstant, {floatType, idHalf, 0x3F000000u});
       Emit(out, OpConstant, {floatType, idMHalf, 0xBF000000u});  // -0.5
       Emit(out, OpConstant, {floatType, idZeroF, 0u});
+      Emit(out, OpConstant, {idU32, idC6, 6});
+      Emit(out, OpConstant, {idU32, idC7, 7});
+      Emit(out, OpConstant, {floatType, idFarZ, 0x3F7FF972u});  // 0.9999
       if (calib) {
         Emit(out, OpTypePointer, {idPtrU64, StoragePhysicalStorageBuffer, idU64});
         Emit(out, OpConstant, {idU32, idK63, 63});
@@ -338,6 +346,28 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
       Emit(out, OpLoad, {floatType, fl0, pf0, MemAligned, 4});
       Emit(out, OpFOrdLessThan, {idBool, noShift, fl0, idMHalf});
       Emit(out, OpSelect, {floatType, k, noShift, idZeroF, k0});
+      // params[7] > 0.5 (hud_3d): there, perspective vertices behind the screen plane (w > conv) keep their
+      // shift: EDF 6 draws its clouds and distant effects into the back buffer after the scene. The HUD
+      // (flat, or drawn in front of the screen plane) stays without shift.
+      uint32_t p7 = fresh(), h3 = fresh(), h3on = fresh(), kp = fresh(), wv0 = fresh(), cv0 = fresh(),
+               pc0 = fresh(), pos0 = fresh(), behind = fresh(), keep = fresh(), p0 = fresh();
+      Emit(out, OpAccessChain, {idPtrFloat, p7, ptrS, idC7});
+      Emit(out, OpLoad, {floatType, h3, p7, MemAligned, 4});
+      Emit(out, OpFOrdGreaterThan, {idBool, h3on, h3, idHalf});
+      {
+        uint32_t pp = posVar;
+        if (idPtrOutVec4) {
+          pp = pos0;
+          Emit(out, OpAccessChain, {idPtrOutVec4, pp, posVar, idMember});
+        }
+        Emit(out, OpLoad, {vec4Type, p0, pp});
+      }
+      Emit(out, OpCompositeExtract, {floatType, wv0, p0, 3});
+      Emit(out, OpAccessChain, {idPtrFloat, pc0, ptrS, idC1});
+      Emit(out, OpLoad, {floatType, cv0, pc0, MemAligned, 4});
+      Emit(out, OpFOrdGreaterThan, {idBool, behind, wv0, cv0});
+      Emit(out, OpLogicalAnd, {idBool, keep, h3on, behind});
+      Emit(out, OpSelect, {floatType, kp, keep, k0, k});
       Emit(out, OpAccessChain, {idPtrFloat, pc, ptrS, idC1});
       Emit(out, OpLoad, {floatType, cv, pc, MemAligned, 4});
       Emit(out, OpAccessChain, {idPtrFloat, ph, ptrS, idC2});
@@ -357,7 +387,7 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
       Emit(out, OpCompositeExtract, {floatType, y, p, 1});
       // perspective geometry: x += k * (w - conv)
       Emit(out, OpFSub, {floatType, d, wv, cv});
-      Emit(out, OpFMul, {floatType, s, k, d});
+      Emit(out, OpFMul, {floatType, s, kp, d});
       Emit(out, OpFAdd, {floatType, nx, x, s});
       // 2D (w == 1): HUD vertices inside the screen get x += k * hud; full-screen passes stay put
       Emit(out, OpFMul, {floatType, xx, x, x});
@@ -368,8 +398,35 @@ PatchResult PatchStereo(const uint32_t* code, size_t n, const char* entryName, u
       Emit(out, OpFMul, {floatType, kh, k, hd});
       Emit(out, OpFAdd, {floatType, hx, x, kh});
       Emit(out, OpSelect, {floatType, hudx, inside, hx, x});
+      // params[6] > 0.5 (sky_far): vertices on the far plane (z >= w: a sky dome drawn with the xyww trick,
+      // or a flat full-screen sky layer) go infinitely far: x += k * w instead of k * (w - conv) (a dome
+      // a few units around the camera otherwise lands near the screen plane). A flat layer (w == 1) is
+      // widened by |k| so the shifted layer still covers the screen edges.
+      uint32_t ps6 = fresh(), sf = fresh(), sfOn = fresh(), zq = fresh(), zFar = fresh(), sky = fresh(),
+               kn = fresh(), kneg = fresh(), ak = fresh(), sc1 = fresh(), sxs = fresh(), skx = fresh(), twoD = fresh(),
+               wFar = fresh(), kw = fresh(), pskx = fresh(), pfx = fresh();
+      Emit(out, OpAccessChain, {idPtrFloat, ps6, ptrS, idC6});
+      Emit(out, OpLoad, {floatType, sf, ps6, MemAligned, 4});
+      Emit(out, OpFOrdGreaterThan, {idBool, sfOn, sf, idHalf});
+      Emit(out, OpCompositeExtract, {floatType, zq, p, 2});
+      Emit(out, OpFMul, {floatType, wFar, wv, idFarZ});
+      Emit(out, OpFOrdGreaterThanEqual, {idBool, zFar, zq, wFar});
+      Emit(out, OpLogicalAnd, {idBool, sky, sfOn, zFar});
+      // (over the finished scene the HUD separation's flag still wins: EDF 6 draws its crosshair there,
+      // on the far plane, and it belongs on the screen plane)
+      uint32_t ks = kp;
+      Emit(out, OpFMul, {floatType, kw, ks, wv});
+      Emit(out, OpFAdd, {floatType, pskx, x, kw});
+      Emit(out, OpSelect, {floatType, pfx, sky, pskx, nx});
+      Emit(out, OpFOrdLessThan, {idBool, kn, ks, idZeroF});
+      Emit(out, OpFSub, {floatType, kneg, idZeroF, ks});
+      Emit(out, OpSelect, {floatType, ak, kn, kneg, ks});
+      Emit(out, OpFAdd, {floatType, sc1, idOne, ak});
+      Emit(out, OpFMul, {floatType, sxs, x, sc1});
+      Emit(out, OpFAdd, {floatType, skx, sxs, ks});
+      Emit(out, OpSelect, {floatType, twoD, sky, skx, hudx});
       Emit(out, OpFOrdNotEqual, {idBool, persp, wv, idOne});
-      Emit(out, OpSelect, {floatType, fx, persp, nx, hudx});
+      Emit(out, OpSelect, {floatType, fx, persp, pfx, twoD});
       Emit(out, OpCompositeInsert, {vec4Type, np, fx, p, 0});
       Emit(out, OpStore, {posPtr, np});
       if (calib) {

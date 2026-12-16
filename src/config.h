@@ -47,6 +47,8 @@ struct Config {
   int hudSplit = 0;
   bool flatMenus = false;
   bool depthNearest = false;
+  bool hud3d = false;   // hud_3d = 1: with hud_separation, perspective draws over the finished scene keep their depth
+  bool skyFar = false;  // sky_far = 1: full-screen layers on the far plane (a flat sky) infinitely far
   bool stream = true;          // live streaming through gamestreamd (gamecapture): connect when it runs
   bool streamFull = false;     // live streaming: full SBS (each eye at the stream size) instead of half SBS   // depth / hybrid: where several scene stages have depth, the nearest wins (else the latest)      // hybrid: screens without a 3D scene (menus) without stereo shift            // the copy is taken after this draw into the back buffer (0 = automatic)
   // occlusion queries (light / flare visibility): 0 normal, 1 never "hidden" (each eye sees the
@@ -61,8 +63,9 @@ struct Config {
   int replayMono = 3;  // replay_2d_frames: 0 2d, 1 hold_eye, 2 skip, 3 alternate
   int replayFallback = 1;      // replay_fallback: 1 hybrid (while many frames cannot be replayed, hybrid mode
                                // for a while, then replay again), 0 off
-  int replayFallbackFails = 8; // replay_fallback_frames: that many of the last 60 frames not replayed -> hybrid
-  float replayFallbackSecs = 5.0f;  // replay_fallback_seconds: first stay in hybrid (doubles if replay fails again soon)
+  int replayFallbackFails = 1; // replay_fallback_frames: that many of the last 60 frames not replayed -> hybrid
+  int replayFallbackClean = 60; // replay_fallback_clean: frames in hybrid (without a mid-frame readback seen) -> replay
+                                // (fixed, it does not grow; 1 = back at once, but each switch moves clouds / menus)
   // replay: answer polls of occlusion queries from the first eye's results (the replay re-runs them)
   bool replayQueryCache = true;
   // replay: a poll of occlusion queries already on the GPU waits up to this long (us) for them instead of

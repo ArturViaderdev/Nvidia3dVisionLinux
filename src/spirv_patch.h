@@ -34,6 +34,12 @@ bool HasPreRasterEntryPoint(const uint32_t* code, size_t wordCount);
 PatchResult PatchScreenSpace(const uint32_t* code, size_t wordCount, uint64_t paramAddress,
                              std::vector<uint32_t>& out, std::string* log = nullptr);
 
+// Compute shaders that draw the sky from each pixel's direction (a cube map read): the pixel position
+// used for the direction is moved by -k * width / 2 while params[6] > 0.5 (sky_far), so the sky is
+// infinitely far instead of on the screen plane. NoPosition = not such a shader.
+PatchResult PatchSkyCompute(const uint32_t* code, size_t wordCount, uint64_t paramAddress,
+                            std::vector<uint32_t>& out, std::string* log = nullptr);
+
 const char* PatchResultName(PatchResult r);
 
 }  // namespace stereo3d

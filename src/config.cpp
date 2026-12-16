@@ -111,6 +111,8 @@ static void ApplyKey(const char* key, const char* val) {
   else if (!strcmp(key, "hud_separation") && ParseBool(val, b)) g_cfg.hudSeparation = b;
   else if (!strcmp(key, "flat_menus") && ParseBool(val, b)) g_cfg.flatMenus = b;
   else if (!strcmp(key, "depth_layers")) g_cfg.depthNearest = !strcasecmp(val, "nearest");
+  else if (!strcmp(key, "sky_far")) g_cfg.skyFar = atoi(val) != 0;
+  else if (!strcmp(key, "hud_3d")) g_cfg.hud3d = atoi(val) != 0;
   else if (!strcmp(key, "stream") && ParseBool(val, b)) g_cfg.stream = b;
   else if (!strcmp(key, "trace_readback") && ParseBool(val, b)) g_cfg.traceReadback = b;
   else if (!strcmp(key, "replay_skip_shadows") && ParseBool(val, b)) g_cfg.replaySkipShadows = b;
@@ -126,8 +128,11 @@ static void ApplyKey(const char* key, const char* val) {
                             !strcasecmp(val, "alternate")) ? 0 : 1;
   else if (!strcmp(key, "replay_fallback_frames"))
     g_cfg.replayFallbackFails = std::clamp(atoi(val), 1, 60);
-  else if (!strcmp(key, "replay_fallback_seconds"))
-    g_cfg.replayFallbackSecs = std::clamp(float(atof(val)), 1.0f, 120.0f);
+  else if (!strcmp(key, "replay_fallback_clean"))
+    g_cfg.replayFallbackClean = std::clamp(atoi(val), 1, 600);
+  else if (!strcmp(key, "replay_fallback_seconds")) {
+    // (older versions: a timed stay in hybrid; now it ends when the frames stop failing)
+  }
   else if (!strcmp(key, "occlusion_queries")) g_cfg.occlusionVisible = !strcasecmp(val, "visible") ? 1 : 0;
   else if (!strcmp(key, "stream_sbs")) g_cfg.streamFull = !strcasecmp(val, "full");
   else if (!strcmp(key, "hud_split")) {
@@ -209,7 +214,7 @@ static void LoadEnv() {
                                 "hide_extensions", "patch_shaders", "log_level", "hotkeys", "emitter",
                                 "emitter_delay_us", "emitter_invert", "emitter_button", "refresh",
                                 "present_images", "test_pattern", "input", "skip_repeats", "shift_shadows", "hide_mesh_shaders", "record_width",
-                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "stream", "stream_sbs", "occlusion_queries", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_fallback", "replay_fallback_frames", "replay_fallback_seconds", "replay_query_cache", "replay_pending_queries", "replay_query_wait_ms", "replay_query_throttle_ms"};
+                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "sky_far", "hud_3d", "stream", "stream_sbs", "occlusion_queries", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_fallback", "replay_fallback_frames", "replay_fallback_clean", "replay_fallback_seconds", "replay_query_cache", "replay_pending_queries", "replay_query_wait_ms", "replay_query_throttle_ms"};
   for (const char* k : kKeys) {
     std::string env = "NV3D_";
     for (const char* c = k; *c; ++c) env += char(toupper(*c));
@@ -237,6 +242,9 @@ void LoadConfig() {
   g_game = DetectGameName();
   std::string dir = ConfigDir();
   LoadFile(dir + "/default.conf");
+  // the game's default profile shipped with 3dvisionlinux (profiles/ in the repository, installed into
+  // ~/.config/3dvision/defaults/): under the user's own profile, which wins key by key
+  const bool shipped = LoadFile(dir + "/defaults/" + g_game + ".conf");
   if (const char* p = getenv("NV3D_CONFIG"); p && *p) g_profile = p;
   else g_profile = dir + "/" + g_game + ".conf";
   bool had = LoadFile(g_profile);
@@ -270,8 +278,8 @@ void LoadConfig() {
     Log(1, "%s: launcher/helper, 3dvision inactive", g_game.c_str());
     return;
   }
-  Log(1, "game=%s profile=%s%s sep=%.4f conv=%.3f swap=%d mode=%s emitter=%d delay=%.0fus", g_game.c_str(),
-      g_profile.c_str(), had ? "" : " (new)", g_cfg.separation, g_cfg.convergence, g_cfg.swapEyes,
+  Log(1, "game=%s profile=%s%s%s sep=%.4f conv=%.3f swap=%d mode=%s emitter=%d delay=%.0fus", g_game.c_str(),
+      g_profile.c_str(), had ? "" : " (new)", shipped ? " (over the shipped default profile)" : "", g_cfg.separation, g_cfg.convergence, g_cfg.swapEyes,
       ModeName(g_cfg.mode), g_cfg.emitter, g_cfg.emitterDelayUs);
 }
 
@@ -298,11 +306,14 @@ void SaveConfig() {
   else fprintf(f, "hud_split = auto\n");
   fprintf(f, "flat_menus = %d\n", g_cfg.flatMenus ? 1 : 0);
   fprintf(f, "depth_layers = %s\n", g_cfg.depthNearest ? "nearest" : "latest");
+  if (g_cfg.skyFar) fprintf(f, "sky_far = 1\n");
+  if (g_cfg.hud3d) fprintf(f, "hud_3d = 1\n");
   if (g_cfg.occlusionVisible) fprintf(f, "occlusion_queries = visible\n");
   if (g_cfg.replaySkipShadows) fprintf(f, "replay_skip_shadows = 1\n");
   if (g_cfg.replayMono != 3)
     fprintf(f, "replay_2d_frames = %s\n", g_cfg.replayMono == 2 ? "skip" : g_cfg.replayMono ? "hold_eye" : "2d");
   if (g_cfg.replayFallback != 1) fprintf(f, "replay_fallback = off\n");
+  if (g_cfg.replayFallbackClean != 60) fprintf(f, "replay_fallback_clean = %d\n", g_cfg.replayFallbackClean);
   fclose(f);
   struct stat st;
   if (stat(g_profile.c_str(), &st) == 0) g_profileMtime = st.st_mtime;
