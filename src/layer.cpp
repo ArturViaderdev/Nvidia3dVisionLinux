@@ -500,6 +500,7 @@ struct DeviceData {
   // which draw into the back buffer ends the scene: the copy is taken after draw number 'split'.
   // Automatic (hud_split = 0): starts at 1 and moves on while the copies do not fit the game image
   uint32_t autoSplit = 1, lastSplit = 0, snapTried = 0, snapMatched = 0;
+  bool splitConfirmed = false;  // HUD separation: this split point matched 90%+ of a window of frames
   int lastHudCfg = -1;
   // dump_shaders: what each pipeline is (vs / fs hashes), for the pass trace of a capture
   std::mutex pipeDescLock;
@@ -5307,6 +5308,7 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
       dd->badReplayWindows = 0;
     }
     const uint32_t sk = dd->skippedPairs.exchange(0), hp = dd->halfPairs.exchange(0), ha = dd->halfAborts.exchange(0);
+    dd->depthCopies = 0;  // (copies of the frames in hybrid: counted by the hybrid stats only)
     std::string extra;
     if (sk) extra += ", " + std::to_string(sk) + " skipped";
     if (hp) extra += ", " + std::to_string(hp) + " as alternate L/R";
@@ -5349,9 +5351,11 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
       dd->subsAbortMax = 0;
     }
   } else if (dd->depthMode) {
-    Log(1, "game %.1f fps -> %.1f stereo pairs/s [%s: depth copies %u, projection %s (%u/%u samples)] | "
+    const uint32_t copies = dd->depthCopies.exchange(0);
+    Log(1, "game %.1f fps -> %.1f stereo pairs/s [%s: depth copies %u (%.1f per frame), projection %s (%u/%u samples)] | "
         "shaders patched %u | sep %.4f conv %.3f%s",
-        sc->statFrames / el, pairs, dd->hybrid ? "hybrid" : "depth", dd->depthCopies.exchange(0),
+        sc->statFrames / el, pairs, dd->hybrid ? "hybrid" : "depth", copies,
+        sc->statFrames ? double(copies) / double(sc->statFrames) : 0.0,
         dd->proj[dd->lastCopyGroup & 3].ok ? "ok" : "not found yet", dd->proj[dd->lastCopyGroup & 3].inliers,
         dd->proj[dd->lastCopyGroup & 3].samples, dd->patchedCount.load(), Cfg().separation, Cfg().convergence,
         Cfg().stereo ? "" : " [2D]");
@@ -5934,6 +5938,7 @@ void RecordSynth(DeviceData* dd, Swapchain* sc, VkCommandBuffer cb, VkImage img,
         dd->snapBad = false;
         dd->loggedSnap = false;
         dd->autoSplit = 1;
+        dd->splitConfirmed = false;
         dd->snapTried = dd->snapMatched = 0;
       }
       if (dd->snapBad && frame >= dd->snapBadUntil) dd->snapBad = false;  // try again now and then
@@ -5989,14 +5994,24 @@ void RecordSynth(DeviceData* dd, Swapchain* sc, VkCommandBuffer cb, VkImage img,
         // (automatic: try after the next draw) or this game does not draw "scene, then HUD"
         const bool tooMuchHud = sTot >= 200 && sHud * 10 > sTot * 4;
         const bool noMatch = dd->snapTried >= 120 && dd->snapMatched * 5 < dd->snapTried;
-        if (dd->snapTried >= 120 && !tooMuchHud && !noMatch) {
+        if (dd->snapTried >= 120 && !tooMuchHud && !noMatch && dd->snapMatched * 10 >= dd->snapTried * 9)
+          dd->splitConfirmed = true;
+        if ((tooMuchHud || noMatch) && dd->splitConfirmed) {
+          // a split point that worked: a bad window is a passing scene (loading, menus, a cutscene
+          // between two missions), not a wrong split. Moving it then made EDF 6's markers double from
+          // the second mission on (copy after draw 2: a marker drawn before it).
+          Log(2, "HUD separation: a bad window of frames (%u of %u matched), keeping the split after draw %u",
+              dd->snapMatched, dd->snapTried, SplitDraw(dd));
+          dd->snapTried = dd->snapMatched = 0;
+          dd->snapTaken = 0;
+        } else if (dd->snapTried >= 120 && !tooMuchHud && !noMatch) {
           if (dd->snapMatched * 10 < dd->snapTried * 9 || dd->traceFrames.load() > 0)
             Log(1, "HUD separation: a copy matched %u of %u frames (split after back buffer draw %u; %u copies taken)",
                 dd->snapMatched, dd->snapTried, SplitDraw(dd), dd->snapTaken.exchange(0));
           dd->snapTried = dd->snapMatched = 0;
           dd->snapTaken = 0;
         }
-        if ((tooMuchHud || noMatch) && !dd->snapBad) {
+        if ((tooMuchHud || noMatch) && !dd->snapBad && !dd->splitConfirmed) {
           const char* why = tooMuchHud ? "too much of the image changed after the copy" : "no copy matches the frames";
           if (Cfg().hudSplit == 0 && dd->autoSplit < 6) {
             ++dd->autoSplit;
