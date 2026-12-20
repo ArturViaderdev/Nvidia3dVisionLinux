@@ -375,6 +375,7 @@ struct DeviceData {
   std::unordered_map<VkSemaphore, Shadow> shadowSems;
   std::atomic<uint32_t> waitsRedirected{0};
   std::vector<VkFence> heldFences;
+  VkPipelineStageFlags flagReaders = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
   std::atomic<uint32_t> uploadAborts{0};  // frames not replayed: replay_uploads = fallback
   bool recMono = false;                       // replay impossible this frame (app needed a signal early)
   std::mutex semLock;
@@ -625,6 +626,9 @@ void SecNoteWait(uint64_t v) {
   ++g_presMatches;
 }
 // (stats: frames of the other device that got the next eye, presents it skipped, submissions)
+// cost of the layer's own work, per frame (stats): parameter updates (each with two pipeline
+// barriers), HUD snapshots, and the GPU time of the second eye's replay
+std::atomic<uint32_t> g_pfCalib{0}, g_pfParams{0}, g_pfSnap{0};
 std::atomic<uint32_t> g_dgRerecorded{0}, g_dgSecondary{0}, g_dgXfb{0}, g_dgXfbResume{0}, g_dgByteCount{0}, g_dgDispatchN{0}, g_dgBufCopy{0};
 std::atomic<uint32_t> g_secApplied{0}, g_secMissed{0}, g_secSubmits{0};
 
@@ -1406,18 +1410,23 @@ void NoteDepthBarrier(CbDepth& st, VkImage img, VkImageLayout oldL, VkImageLayou
 
 // params.flags (projection samples): 1 + stage inside the scene's passes, 0 elsewhere (shadow maps,
 // reflections... have other cameras). Recorded in the game's command buffer, outside render passes.
+// Only the patched vertex (geometry, tessellation) shaders read params.flags: the barriers wait for
+// those stages, not for all the earlier work. With ALL_COMMANDS each change drained the GPU (pixel
+// shading of every pass before it): in hybrid EDF 5 changes it 200-370 times a frame (scene passes,
+// shadow maps), and its frame rate fell to ~35.
 void SetCalibFlag(DeviceData* dd, VkCommandBuffer cb, float v) {
+  ++g_pfCalib;
+  const VkPipelineStageFlags readers = dd->flagReaders;
   VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0,
-                           nullptr, 0, nullptr);
+  dd->d.CmdPipelineBarrier(cb, readers | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre,
+                           0, nullptr, 0, nullptr);
   dd->d.CmdUpdateBuffer(cb, dd->paramBuf, 12, 4, &v);
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
-                           nullptr, 0, nullptr);
+  dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, readers, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 // params.flags = -2: the passes drawing the HUD over the copied scene (HUD separation) render without
@@ -1576,6 +1585,7 @@ void VoteBackbufferLocked(DeviceData* dd, VkImage cand) {
 
 // copies the back buffer (= the scene without HUD) into snapBuf, outside any render pass
 void RecordSnapshot(DeviceData* dd, VkCommandBuffer cb, VkImage img, VkImageLayout layout) {
+  ++g_pfSnap;
   VkBuffer dst;
   VkExtent2D ext;
   VkImage rimg;
@@ -2385,6 +2395,7 @@ PFN_vkCmdResetQueryPool g_nextCmdReset = nullptr;
 PFN_vkResetQueryPool g_nextHostReset = nullptr, g_nextHostResetExt = nullptr;
 PFN_vkCmdBeginQuery g_nextBeginQuery = nullptr;
 PFN_vkCmdDispatchIndirect g_nextDispInd = nullptr;
+PFN_vkCmdWriteTimestamp g_nextWriteTs = nullptr;
 PFN_vkCmdBeginTransformFeedbackEXT g_nextXfb = nullptr;
 PFN_vkCmdDrawIndirectByteCountEXT g_nextByteCount = nullptr;
 VKAPI_ATTR void VKAPI_CALL hook_CmdBeginTransformFeedbackEXT(VkCommandBuffer cb, uint32_t first, uint32_t n,
@@ -2411,6 +2422,7 @@ void DiagLoad(DeviceData* dd) {
   g_nextHostResetExt = (PFN_vkResetQueryPool)g(dd->device, "vkResetQueryPoolEXT");
   g_nextBeginQuery = (PFN_vkCmdBeginQuery)g(dd->device, "vkCmdBeginQuery");
   g_nextDispInd = (PFN_vkCmdDispatchIndirect)g(dd->device, "vkCmdDispatchIndirect");
+  g_nextWriteTs = (PFN_vkCmdWriteTimestamp)g(dd->device, "vkCmdWriteTimestamp");
   g_nextXfb = (PFN_vkCmdBeginTransformFeedbackEXT)g(dd->device, "vkCmdBeginTransformFeedbackEXT");
   g_nextByteCount = (PFN_vkCmdDrawIndirectByteCountEXT)g(dd->device, "vkCmdDrawIndirectByteCountEXT");
   g_nextSetEvent = (PFN_vkCmdSetEvent)g(dd->device, "vkCmdSetEvent");
@@ -2500,6 +2512,59 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_GetEventStatus(VkDevice device, VkEvent e) {
   if (f <= g_evDone) return r;
   ++g_evHeld;
   return VK_EVENT_RESET;
+}
+
+// GPU timestamps around the second eye's replay (cb A start .. cb B end)
+struct TsProf {
+  VkQueryPool pool = VK_NULL_HANDLE;
+  bool tried = false;
+  float periodNs = 1.0f;
+  uint64_t written[16] = {};  // frame + 1 per slot
+  double sumMs = 0, maxMs = 0, frameSumMs = 0;
+  uint32_t n = 0, frames = 0;
+  uint64_t lastEnd = 0;
+};
+TsProf g_ts;
+std::mutex g_tsLock;
+void TsBegin(DeviceData* dd, VkCommandBuffer cb, uint64_t frame) {
+  std::lock_guard<std::mutex> l(g_tsLock);
+  if (!g_ts.tried) {
+    g_ts.tried = true;
+    VkPhysicalDeviceProperties pr{};
+    if (dd->inst && dd->inst->d.GetPhysicalDeviceProperties) dd->inst->d.GetPhysicalDeviceProperties(dd->phys, &pr);
+    g_ts.periodNs = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1.0f;
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = 32;
+    if (!pr.limits.timestampComputeAndGraphics ||
+        dd->d.CreateQueryPool(dd->device, &qi, nullptr, &g_ts.pool) != VK_SUCCESS) g_ts.pool = VK_NULL_HANDLE;
+  }
+  if (!g_ts.pool) return;
+  const uint32_t slot = uint32_t(frame % 16);
+  // the result of this slot's previous use (16 frames ago): long done
+  if (g_ts.written[slot] >= 2) {
+    uint64_t v[2];
+    if (dd->d.GetQueryPoolResults(dd->device, g_ts.pool, slot * 2, 2, sizeof(v), v, 8, VK_QUERY_RESULT_64_BIT) ==
+        VK_SUCCESS && v[1] > v[0]) {
+      const double ms = double(v[1] - v[0]) * g_ts.periodNs / 1e6;
+      g_ts.sumMs += ms;
+      g_ts.maxMs = std::max(g_ts.maxMs, ms);
+      ++g_ts.n;
+    }
+    g_ts.written[slot] = 0;
+  }
+  if (!g_nextCmdReset || !g_nextWriteTs) return;
+  g_nextCmdReset(cb, g_ts.pool, slot * 2, 2);
+  g_nextWriteTs(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ts.pool, slot * 2);
+  g_ts.written[slot] = 1;  // (begun)
+}
+void TsEnd(DeviceData* dd, VkCommandBuffer cb, uint64_t frame) {
+  std::lock_guard<std::mutex> l(g_tsLock);
+  if (!g_ts.pool || !g_nextWriteTs) return;
+  const uint32_t slot = uint32_t(frame % 16);
+  if (!g_ts.written[slot]) return;  // (not begun in this frame's A)
+  g_nextWriteTs(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts.pool, slot * 2 + 1);
+  g_ts.written[slot] = frame + 2;
 }
 
 void QcLoad(DeviceData* dd) {
@@ -3301,6 +3366,16 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice phys, const Vk
   }
 
   dd->gfxFamily = gfxFam;
+  {  // the shader stages that read params.flags (the patched vertex / geometry / tessellation shaders)
+    const VkPhysicalDeviceFeatures* f = pci->pEnabledFeatures;
+    for (auto* n = (const VkBaseInStructure*)pci->pNext; n && !f; n = n->pNext)
+      if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) f = &((const VkPhysicalDeviceFeatures2*)n)->features;
+    dd->flagReaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (f && f->geometryShader) dd->flagReaders |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+    if (f && f->tessellationShader)
+      dd->flagReaders |=
+          VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+  }
   dd->presentWait = presentWait && dd->d.WaitForPresentKHR;
   if (presIdx >= 0) {
     VkQueue q = VK_NULL_HANDLE;
@@ -4871,6 +4946,7 @@ bool WritePPM(DeviceData* dd, HostBuf& hb, VkFormat fmt, VkExtent2D e, const std
 }
 
 void UpdateParams(DeviceData* dd, VkCommandBuffer cb, float k, int cond) {
+  ++g_pfParams;
   const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
   // (params[3], the projection-sample flag, belongs to the scene's passes in depth / hybrid mode)
   float data[8] = {k, Cfg().convergence, HudFactor(), 0.0f, ScreenFixFactor(), dd->sceneVpW.load(),
@@ -5723,6 +5799,15 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
           g_dgSecondary.exchange(0) / fr, g_dgXfb.exchange(0) / fr, g_dgXfbResume.exchange(0) / fr,
           g_dgByteCount.exchange(0) / fr, g_dgDispatchN.exchange(0) / fr);
       g_replayQueryResets = 0;
+      {
+        std::lock_guard<std::mutex> tl(g_tsLock);
+        Log(1, "  layer's own work per frame: parameter updates %.1f (pass flags %.1f), HUD snapshots %.1f; GPU time "
+            "of the second eye's replay (with the layer's copies) %.2f ms average, %.2f ms max (%u frames)",
+            g_pfParams.exchange(0) / fr, g_pfCalib.exchange(0) / fr, g_pfSnap.exchange(0) / fr,
+            g_ts.n ? g_ts.sumMs / g_ts.n : 0.0, g_ts.maxMs, g_ts.n);
+        g_ts.sumMs = g_ts.maxMs = 0;
+        g_ts.n = 0;
+      }
     }
     uint64_t n = dd->occReads.exchange(0), z = dd->occZero.exchange(0);
     if (n && dd->occLogTick++ % 12 == 0) {  // first time, then every minute
@@ -6857,6 +6942,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   VkCommandBuffer a = vi.cmd;
   dd->d.ResetCommandBuffer(a, 0);
   dd->d.BeginCommandBuffer(a, &bi);
+  if (doReplay) TsBegin(dd, a, dd->frame);
   Barrier(dd, a, vi.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL,
           VK_ACCESS_MEMORY_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
   // a frame that could not be replayed (replay_2d_frames): skipped by default, so the last 3D pair
@@ -6941,6 +7027,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
     if (cap.on) RecordCapture(dd, sc, b, cap, slot);
     Barrier(dd, b, vi.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, XFER, 0, ALL, 0);
     UpdateParams(dd, b, ReplayEyeK(dd, 0), 1);  // left eye for the next frame
+    TsEnd(dd, b, dd->frame);
     dd->d.EndCommandBuffer(b);
   }
 
