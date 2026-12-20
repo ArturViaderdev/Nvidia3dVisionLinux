@@ -12,7 +12,10 @@ $CXX -std=c++17 -O2 -g0 -fPIC -shared -fvisibility=hidden -Wall -Wno-missing-fie
   -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,-z,defs -ldl -pthread
 mv -f build/lib3dvision_layer.so.new build/lib3dvision_layer.so
 # 32-bit layer for 32-bit games (old DX9/DX11 games under Proton). Needs g++-multilib;
-# without it the included build/lib3dvision_layer32.so is used.
+# without it the included prebuilt/lib3dvision_layer32.so is copied to build/.
+# build/ is not in git (.gitignore): building never changes tracked files, so git pull keeps working.
+# The binaries for people without a compiler are in prebuilt/: ./build.sh --prebuilt refreshes them
+# (for the maintainer, before a release).
 if echo 'int main(){}' | $CXX -m32 -x c++ - -o /dev/null 2>/dev/null; then
   $CXX -m32 -std=c++17 -O2 -g0 -fPIC -shared -fvisibility=hidden -Wall -Wno-missing-field-initializers \
     -Ithird_party/include \
@@ -21,9 +24,16 @@ if echo 'int main(){}' | $CXX -m32 -x c++ - -o /dev/null 2>/dev/null; then
     -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,-z,defs -ldl -pthread
   mv -f build/lib3dvision_layer32.so.new build/lib3dvision_layer32.so
 else
-  echo "(no 32-bit compiler: using the included build/lib3dvision_layer32.so; sudo apt install g++-multilib to rebuild it)"
+  [ -f prebuilt/lib3dvision_layer32.so ] && cp -f prebuilt/lib3dvision_layer32.so build/lib3dvision_layer32.so
+  echo "(no 32-bit compiler: using the included prebuilt/lib3dvision_layer32.so; sudo apt install g++-multilib to rebuild it)"
 fi
 $CXX -std=c++17 -O2 -Wall -Ithird_party/include tools/3dvision-tool.cpp src/emitter.cpp src/config.cpp src/spirv_patch.cpp src/spirv_screenfix.cpp src/spirv_sky.cpp \
   -o build/3dvision-tool.new -ldl -pthread
 mv -f build/3dvision-tool.new build/3dvision-tool
 echo "OK -> build/lib3dvision_layer.so build/lib3dvision_layer32.so build/3dvision-tool"
+if [ "$1" = "--prebuilt" ]; then
+  mkdir -p prebuilt
+  cp -f build/lib3dvision_layer.so build/3dvision-tool prebuilt/
+  [ -f build/lib3dvision_layer32.so ] && cp -f build/lib3dvision_layer32.so prebuilt/
+  echo "prebuilt/ updated with these binaries"
+fi

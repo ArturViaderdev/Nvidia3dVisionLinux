@@ -6,15 +6,17 @@ cd "$(dirname "$0")"
 if command -v g++ >/dev/null 2>&1; then
   ./build.sh || echo "Aviso: no se pudo recompilar, uso los binarios incluidos."
 fi
-[ -f build/lib3dvision_layer.so ] || { echo "Falta build/lib3dvision_layer.so (instala g++ y ejecuta ./build.sh)"; exit 1; }
+# binaries: the ones just built (build/, not in git) or else the included ones (prebuilt/)
+bin() { if [ -f "build/$1" ]; then echo "build/$1"; elif [ -f "prebuilt/$1" ]; then echo "prebuilt/$1"; fi; }
+[ -n "$(bin lib3dvision_layer.so)" ] || { echo "Falta lib3dvision_layer.so (instala g++ y ejecuta ./build.sh)"; exit 1; }
 
 install_to() {   # $1 = data dir (contiene vulkan/implicit_layer.d), $2 = lib dir
   mkdir -p "$1/vulkan/implicit_layer.d" "$2"
-  cp build/lib3dvision_layer.so "$2/"
+  cp "$(bin lib3dvision_layer.so)" "$2/"
   sed "s#@LIB@#$2/lib3dvision_layer.so#" 3dvision_layer.json.in > "$1/vulkan/implicit_layer.d/3dvision.json"
   echo "  capa -> $1/vulkan/implicit_layer.d/3dvision.json"
-  if [ -f build/lib3dvision_layer32.so ]; then  # 32-bit games
-    cp build/lib3dvision_layer32.so "$2/"
+  if [ -n "$(bin lib3dvision_layer32.so)" ]; then  # 32-bit games
+    cp "$(bin lib3dvision_layer32.so)" "$2/"
     sed "s#@LIB@#$2/lib3dvision_layer32.so#; s#VK_LAYER_3DVISION_linux#VK_LAYER_3DVISION_linux_32#" 3dvision_layer.json.in \
       > "$1/vulkan/implicit_layer.d/3dvision32.json"
     echo "  capa 32 bits -> $1/vulkan/implicit_layer.d/3dvision32.json"
@@ -35,7 +37,7 @@ cp tools/3dvision-run "$HOME/.local/bin/3dvision-run"
 cp tools/3dvision-recorder "$HOME/.local/bin/3dvision-recorder"
 cp tools/3dvision-shader-scan "$HOME/.local/bin/3dvision-shader-scan"
 chmod +x "$HOME/.local/bin/3dvision-run" "$HOME/.local/bin/3dvision-recorder" "$HOME/.local/bin/3dvision-shader-scan"
-[ -f build/3dvision-tool ] && cp build/3dvision-tool "$HOME/.local/bin/3dvision-tool"
+[ -n "$(bin 3dvision-tool)" ] && cp "$(bin 3dvision-tool)" "$HOME/.local/bin/3dvision-tool"
 echo "  lanzador -> $HOME/.local/bin/3dvision-run"
 echo "  herramienta del emisor -> $HOME/.local/bin/3dvision-tool"
 

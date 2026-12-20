@@ -5,9 +5,9 @@
 # NOT TESTED on Bazzite. / NO PROBADO en Bazzite.
 #
 # Differences from install.sh / Diferencias con install.sh:
-#  - The host has no compiler (the system is read-only): it uses the binaries included in build/,
+#  - The host has no compiler (the system is read-only): it uses the binaries included in prebuilt/,
 #    or builds them inside a toolbox / distrobox container if you pass --build.
-#    El sistema no tiene compilador (es de solo lectura): usa los binarios incluidos en build/,
+#    El sistema no tiene compilador (es de solo lectura): usa los binarios incluidos en prebuilt/,
 #    o los compila dentro de un contenedor toolbox / distrobox si pasas --build.
 #  - Installs the udev rule for the emitter in /etc (writable on rpm-ostree), asking for sudo.
 #    Instala la regla udev del emisor en /etc (escribible en rpm-ostree), pidiendo sudo.
@@ -37,15 +37,17 @@ if [ "$1" = "--build" ]; then
 elif command -v g++ >/dev/null 2>&1; then
   ./build.sh || echo "Could not rebuild: using the included binaries / No se pudo recompilar: uso los binarios incluidos."
 fi
-[ -f build/lib3dvision_layer.so ] || { echo "Missing / Falta build/lib3dvision_layer.so (./install-bazzite.sh --build)"; exit 1; }
+# binaries: the ones just built (build/, not in git) or else the included ones (prebuilt/)
+bin() { if [ -f "build/$1" ]; then echo "build/$1"; elif [ -f "prebuilt/$1" ]; then echo "prebuilt/$1"; fi; }
+[ -n "$(bin lib3dvision_layer.so)" ] || { echo "Missing / Falta lib3dvision_layer.so (./install-bazzite.sh --build)"; exit 1; }
 
 install_to() {   # $1 = data dir (has vulkan/implicit_layer.d), $2 = lib dir
   mkdir -p "$1/vulkan/implicit_layer.d" "$2"
-  cp build/lib3dvision_layer.so "$2/"
+  cp "$(bin lib3dvision_layer.so)" "$2/"
   sed "s#@LIB@#$2/lib3dvision_layer.so#" 3dvision_layer.json.in > "$1/vulkan/implicit_layer.d/3dvision.json"
   echo "  layer / capa -> $1/vulkan/implicit_layer.d/3dvision.json"
-  if [ -f build/lib3dvision_layer32.so ]; then  # 32-bit games / juegos de 32 bits
-    cp build/lib3dvision_layer32.so "$2/"
+  if [ -n "$(bin lib3dvision_layer32.so)" ]; then  # 32-bit games / juegos de 32 bits
+    cp "$(bin lib3dvision_layer32.so)" "$2/"
     sed "s#@LIB@#$2/lib3dvision_layer32.so#; s#VK_LAYER_3DVISION_linux#VK_LAYER_3DVISION_linux_32#" 3dvision_layer.json.in \
       > "$1/vulkan/implicit_layer.d/3dvision32.json"
     echo "  32-bit layer / capa 32 bits -> $1/vulkan/implicit_layer.d/3dvision32.json"
@@ -67,7 +69,7 @@ for t in 3dvision-run 3dvision-recorder 3dvision-shader-scan; do
   cp "tools/$t" "$HOME/.local/bin/$t"
   chmod +x "$HOME/.local/bin/$t"
 done
-[ -f build/3dvision-tool ] && cp build/3dvision-tool "$HOME/.local/bin/3dvision-tool"
+[ -n "$(bin 3dvision-tool)" ] && cp "$(bin 3dvision-tool)" "$HOME/.local/bin/3dvision-tool"
 echo "  launcher / lanzador -> $HOME/.local/bin/3dvision-run"
 
 # perfiles predeterminados de juegos (profiles/): se renuevan en cada instalación; tu perfil propio

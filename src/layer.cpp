@@ -42,7 +42,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -505,6 +507,14 @@ struct DeviceData {
   // dump_shaders: what each pipeline is (vs / fs hashes), for the pass trace of a capture
   std::mutex pipeDescLock;
   std::unordered_map<VkPipeline, std::string> pipeDesc;
+  // a device that renders but presents nothing (another device presents its images: Xbox 360
+  // recompilations such as OutRun Online Arcade render on one VkDevice and show it with another): its
+  // stereo parameters follow the presenting device's eye, frame by frame (alternate mode)
+  std::mutex secLock;
+  uint64_t secApplied = 0;
+  uint64_t secShown = 0;  // (presenting device: the drawing device's frame count at the last present)
+  std::map<std::tuple<uint32_t, uint32_t, uint32_t>, VkCommandBuffer> secCbs;  // (family, k, conv) -> update
+  std::map<uint32_t, VkCommandPool> secPools;
   std::atomic<int> traceFrames{0};  // Ctrl+Shift+F11 in depth / hybrid: log the passes of the next frame
   uint64_t snapBadUntil = 0;
   VkBuffer depthBuf = VK_NULL_HANDLE;       // raw depth copy, written inside the game's command buffers
@@ -555,6 +565,65 @@ InstanceData* InstFromPhys(VkPhysicalDevice p) {
   if (g_instByKey.size() == 1) return g_instByKey.begin()->second;
   return nullptr;
 }
+// the presenting device's next eye, for devices that render without presenting (see secLock)
+std::atomic<uint64_t> g_secSeq{0};
+std::atomic<uint32_t> g_secK{0};
+// the rendering device's frames (one per submission): each one is drawn for the next eye in turn;
+// the presenting device shows each image in the eye it was drawn for (g_secRight: the latest one)
+std::atomic<uint64_t> g_secFrames{0};
+std::atomic<bool> g_secRight{false};
+std::atomic<int64_t> g_secLastNs{0};
+// Which frame does the presenting device show? The drawing device signals a timeline semaphore when a
+// frame is done and the presenting device waits for that value (shared semaphore): value -> eye.
+std::mutex g_secValLock;
+std::unordered_map<uint64_t, bool> g_secVal;
+std::deque<uint64_t> g_secValOrder;
+std::atomic<bool> g_presRight{false};
+std::atomic<int64_t> g_presMatchNs{0};
+std::atomic<uint32_t> g_presMatches{0}, g_secSignals{0};
+// secondary_frames = submit: each submission of the drawing device is a frame; the presenting device
+// shows them in order (the eyes of the frames not shown yet)
+std::mutex g_secQLock;
+std::deque<bool> g_secQueue;
+std::atomic<uint32_t> g_secQDropped{0};
+// Ctrl+Shift+F11 with another drawing device: the order of its submissions and the presents, to find
+// where its frames begin and end
+std::atomic<int> g_secTrace{0};
+std::atomic<int64_t> g_secTrace0{0};
+void SecTrace(const char* what, int a, int b, int c, int d, int e) {
+  if (g_secTrace.load() <= 0) return;
+  const int left = --g_secTrace;
+  if (left < 0) return;
+  Log(1, "  [%7.2f ms] %s %d %d %d %d %d", (int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) - g_secTrace0.load()) / 1e6, what, a, b, c, d, e);
+  if (!left) Log(1, "---- end of the device order trace");
+}
+void SecNoteSignal(uint64_t v, bool right) {
+  if (!v) return;
+  std::lock_guard<std::mutex> l(g_secValLock);
+  auto it = g_secVal.find(v);
+  if (it == g_secVal.end()) {
+    g_secValOrder.push_back(v);
+    if (g_secValOrder.size() > 512) {
+      g_secVal.erase(g_secValOrder.front());
+      g_secValOrder.pop_front();
+    }
+  }
+  g_secVal[v] = right;
+  ++g_secSignals;
+}
+void SecNoteWait(uint64_t v) {
+  if (!v) return;
+  std::lock_guard<std::mutex> l(g_secValLock);
+  auto it = g_secVal.find(v);
+  if (it == g_secVal.end()) return;
+  g_presRight = it->second;
+  g_presMatchNs = int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count());
+  ++g_presMatches;
+}
+// (stats: frames of the other device that got the next eye, presents it skipped, submissions)
+std::atomic<uint32_t> g_secApplied{0}, g_secMissed{0}, g_secSubmits{0};
+
 DeviceData* Dev(const void* h) {
   std::lock_guard<std::mutex> l(g_lock);
   auto it = g_devByKey.find(Key(h));
@@ -1072,6 +1141,7 @@ struct CbDepth {
   std::vector<QEnd> qEnds;        // replay: occlusion queries ended in this command buffer
   std::vector<uint64_t> ssKeys;   // shadow passes (image / layer / mip) cleared in this command buffer
   int flag = -1;        // params.flags last set in this command buffer (-1: not yet)
+  bool shadowPass = false;  // unshift_shadows: this pass draws a shadow map without stereo shift
   // the scene depth to copy: copied once per stage, just before the game clears it for the next stage
   // or when the command buffer ends (not after every pass: EDF 6 has ~30 scene passes per frame)
   bool pending = false;
@@ -1928,6 +1998,21 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint
 // before the game's pass begins: projection samples on (tagged with the stage) for the scene's passes,
 // off for the other passes with a depth buffer (shadow maps, reflections: other cameras). Written only
 // when the value changes in this command buffer: every write costs a full pipeline barrier.
+// a depth-only pass whose image is far from the game image's shape: a shadow map
+bool ShadowMapPass(DeviceData* dd, const VkRenderingInfo* ri) {
+  for (uint32_t i = 0; i < ri->colorAttachmentCount; ++i)
+    if (ri->pColorAttachments && ri->pColorAttachments[i].imageView) return false;
+  std::lock_guard<std::mutex> l(dd->depthLock);
+  auto v = dd->depthViews.find(ri->pDepthAttachment->imageView);
+  if (v == dd->depthViews.end()) return false;
+  auto im = dd->depthImgs.find(v->second.img);
+  if (im == dd->depthImgs.end()) return false;
+  const float w = float(std::max(1u, im->second.ext.width >> v->second.mip));
+  const float h = float(std::max(1u, im->second.ext.height >> v->second.mip));
+  const float want = dd->depthAspect.load();
+  return want > 0 && std::fabs(w / h / want - 1.0f) > 0.30f;
+}
+
 void CalibBeforePass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri) {
   CbDepth& st = *t.st;
   DeviceData* dd = t.dd;
@@ -1984,12 +2069,31 @@ void CalibBeforePass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri) {
     want = int(1 + g);
   } else if (ri->pDepthAttachment && ri->pDepthAttachment->imageView) {
     want = 0;
+    // unshift_shadows: a depth-only pass into an image that does not have the game's shape (a square
+    // shadow map) is seen from a light, the same for both eyes: drawn without stereo shift. With the
+    // shift each eye had its own shadow map; in hybrid (one real eye per frame, alternating) the
+    // shadows on the ground jumped between two places (EDF 5, EDF 6).
+    if (Cfg().unshiftShadows && ShadowMapPass(dd, ri)) {
+      want = kFlagNoShift;
+      st.shadowPass = true;
+    }
   } else {
     return;
   }
   if (st.flag == want) return;
   SetCalibFlag(dd, cb, float(want));
   st.flag = want;
+}
+
+// (after a shadow-map pass drawn without stereo shift: back to normal)
+void ShadowPassEnd(TlsCb& t, VkCommandBuffer cb) {
+  CbDepth& st = *t.st;
+  if (!st.shadowPass || st.suspending) return;
+  st.shadowPass = false;
+  if (st.flag == kFlagNoShift) {
+    SetCalibFlag(t.dd, cb, 0.0f);
+    st.flag = 0;
+  }
 }
 
 VKAPI_ATTR void VKAPI_CALL hook_CmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src,
@@ -2045,6 +2149,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdEndRendering(VkCommandBuffer cb) {
   t.dd->d.CmdEndRendering(cb);
   TraceEnd(t);
   EndRenderingCommon(t, cb);
+  ShadowPassEnd(t, cb);
   AfterColorPass(t, cb);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdEndRenderingKHR(VkCommandBuffer cb) {
@@ -2052,6 +2157,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdEndRenderingKHR(VkCommandBuffer cb) {
   (t.dd->d.CmdEndRenderingKHR ? t.dd->d.CmdEndRenderingKHR : t.dd->d.CmdEndRendering)(cb);
   TraceEnd(t);
   EndRenderingCommon(t, cb);
+  ShadowPassEnd(t, cb);
   AfterColorPass(t, cb);
 }
 // ------------------------------------------------------------------------------------
@@ -3099,6 +3205,13 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocatio
   StopStreamer(dd);
   dd->stopWatchdog = true;
   if (dd->watchdog.joinable()) dd->watchdog.join();
+  if (!dd->secPools.empty()) {  // (a device that renders without presenting: its parameter updates)
+    dd->d.DeviceWaitIdle(device);
+    for (auto& kv : dd->secPools)
+      if (kv.second) dd->d.DestroyCommandPool(device, kv.second, nullptr);
+    dd->secPools.clear();
+    dd->secCbs.clear();
+  }
   if (dd->qcOk) {  // replay: the copies of the occlusion query results
     dd->d.DeviceWaitIdle(device);
     for (auto& s : dd->qcSlots) {
@@ -3307,8 +3420,98 @@ void CheckQueueCapLocked(DeviceData* dd) {
   }
 }
 
+void UpdateParams(DeviceData* dd, VkCommandBuffer cb, float k, int cond = -1);
+// a device without a swapchain, while another device presents in alternate mode: the command buffer
+// that sets its stereo parameters to the presenting device's next eye, once per presented frame
+// (prepended to its first submission after that present). Recorded once per value, reused.
+VkCommandBuffer SecondaryParamCb(DeviceData* dd, VkQueue q) {
+  const uint64_t seq = g_secSeq.load();
+  if (!seq || dd->swapCount.load() || !dd->stereoShaders || dd->replay || dd->depthMode || !dd->paramBuf) return VK_NULL_HANDLE;
+  std::lock_guard<std::mutex> l(dd->secLock);
+  ++g_secSubmits;
+  if (dd->secApplied == seq && !Cfg().secFrames) return VK_NULL_HANDLE;  // (more submissions before the next present: the same frame)
+  if (!dd->secApplied) Log(1, "this device presents nothing: each of its frames is drawn for the next eye, and the "
+                              "presenting device shows it in that eye");
+  else if (seq > dd->secApplied + 1) g_secMissed += uint32_t(seq - dd->secApplied - 1);
+  ++g_secApplied;
+  dd->secApplied = seq;
+  const uint32_t fam = GetQueueInfo(dd, q)->family;
+  if (fam == UINT32_MAX) return VK_NULL_HANDLE;
+  // (the submissions between two presents make one frame: drawn for the next eye; the presenting
+  // device shows its image in that eye. OutRun's menus send two submissions per frame.)
+  const uint64_t f = ++g_secFrames;
+  g_secRight = (f & 1) != 0;
+  if (Cfg().secFrames) {
+    std::lock_guard<std::mutex> ql(g_secQLock);
+    g_secQueue.push_back((f & 1) != 0);
+    while (g_secQueue.size() > 4) {  // the presenting device fell behind: keep the newest frames
+      g_secQueue.pop_front();
+      ++g_secQDropped;
+    }
+  }
+  g_secLastNs = NowNs();
+  float k = EyeK(f), conv = Cfg().convergence;
+  uint32_t kb;
+  memcpy(&kb, &k, 4);
+  uint32_t cb32;
+  memcpy(&cb32, &conv, 4);
+  auto key = std::make_tuple(fam, kb, cb32);
+  auto it = dd->secCbs.find(key);
+  if (it != dd->secCbs.end()) return it->second;
+  VkCommandPool& pool = dd->secPools[fam];
+  if (!pool) {
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.queueFamilyIndex = fam;
+    if (dd->d.CreateCommandPool(dd->device, &pci, nullptr, &pool) != VK_SUCCESS) { pool = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+  }
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  ai.commandPool = pool;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  if (dd->d.AllocateCommandBuffers(dd->device, &ai, &cb) != VK_SUCCESS) return VK_NULL_HANDLE;
+  if (dd->setLoaderData) dd->setLoaderData(dd->device, cb);
+  else *(void**)cb = *(void**)dd->device;
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+  dd->d.BeginCommandBuffer(cb, &bi);
+  UpdateParams(dd, cb, k);
+  dd->d.EndCommandBuffer(cb);
+  dd->secCbs[key] = cb;
+  return cb;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
   DeviceData* dd = Dev(q);
+  if (g_secTrace.load() > 0 && n) {
+    uint32_t cbs = 0, w = 0, sg = 0;
+    for (uint32_t i = 0; i < n; ++i) { cbs += s[i].commandBufferCount; w += s[i].waitSemaphoreCount; sg += s[i].signalSemaphoreCount; }
+    SecTrace(dd->swapCount.load() ? "A submit  (n cbs waits signals fence):" : "B submit  (n cbs waits signals fence):",
+             int(n), int(cbs), int(w), int(sg), f ? 1 : 0);
+  }
+  std::vector<VkSubmitInfo> secSi;
+  std::vector<VkCommandBuffer> secCbv;
+  if (n && g_secSeq.load()) {
+    if (VkCommandBuffer pc = SecondaryParamCb(dd, q)) {
+      secSi.assign(s, s + n);
+      secCbv.push_back(pc);
+      secCbv.insert(secCbv.end(), s[0].pCommandBuffers, s[0].pCommandBuffers + s[0].commandBufferCount);
+      secSi[0].commandBufferCount = uint32_t(secCbv.size());
+      secSi[0].pCommandBuffers = secCbv.data();
+      s = secSi.data();
+    }
+    const bool drawing = dd->secApplied && !dd->swapCount.load(), presenting = dd->swapCount.load() > 0;
+    if (drawing || presenting)
+      for (uint32_t i = 0; i < n; ++i)
+        for (auto* p = (const VkBaseInStructure*)s[i].pNext; p; p = p->pNext)
+          if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+            auto* t = (const VkTimelineSemaphoreSubmitInfo*)p;
+            if (drawing)
+              for (uint32_t k = 0; k < t->signalSemaphoreValueCount; ++k) SecNoteSignal(t->pSignalSemaphoreValues[k], g_secRight.load());
+            else
+              for (uint32_t k = 0; k < t->waitSemaphoreValueCount; ++k) SecNoteWait(t->pWaitSemaphoreValues[k]);
+          }
+  }
   if (dd->replay) {
     NoteSubmitTime(dd);
     if (dd->qcOk)
@@ -3449,6 +3652,33 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
 
 VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f,
                        PFN_vkQueueSubmit2 fn) {
+  if (g_secTrace.load() > 0 && n) {
+    uint32_t cbs = 0, w = 0, sg = 0;
+    for (uint32_t i = 0; i < n; ++i) { cbs += s[i].commandBufferInfoCount; w += s[i].waitSemaphoreInfoCount; sg += s[i].signalSemaphoreInfoCount; }
+    SecTrace(dd->swapCount.load() ? "A submit2 (n cbs waits signals fence):" : "B submit2 (n cbs waits signals fence):",
+             int(n), int(cbs), int(w), int(sg), f ? 1 : 0);
+  }
+  std::vector<VkSubmitInfo2> secSi;
+  std::vector<VkCommandBufferSubmitInfo> secCbv;
+  if (n && g_secSeq.load()) {
+    if (VkCommandBuffer pc = SecondaryParamCb(dd, q)) {
+      secSi.assign(s, s + n);
+      VkCommandBufferSubmitInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+      ci.commandBuffer = pc;
+      secCbv.push_back(ci);
+      secCbv.insert(secCbv.end(), s[0].pCommandBufferInfos, s[0].pCommandBufferInfos + s[0].commandBufferInfoCount);
+      secSi[0].commandBufferInfoCount = uint32_t(secCbv.size());
+      secSi[0].pCommandBufferInfos = secCbv.data();
+      s = secSi.data();
+    }
+    const bool drawing = dd->secApplied && !dd->swapCount.load(), presenting = dd->swapCount.load() > 0;
+    for (uint32_t i = 0; i < n && (drawing || presenting); ++i) {
+      if (drawing)
+        for (uint32_t k = 0; k < s[i].signalSemaphoreInfoCount; ++k) SecNoteSignal(s[i].pSignalSemaphoreInfos[k].value, g_secRight.load());
+      else
+        for (uint32_t k = 0; k < s[i].waitSemaphoreInfoCount; ++k) SecNoteWait(s[i].pWaitSemaphoreInfos[k].value);
+    }
+  }
   if (dd->replay) {
     NoteSubmitTime(dd);
     if (dd->qcOk)
@@ -3740,10 +3970,14 @@ VkResult WaitSemCommon(DeviceData* dd, VkDevice device, const VkSemaphoreWaitInf
 }
 VKAPI_ATTR VkResult VKAPI_CALL hook_WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t t) {
   DeviceData* dd = Dev(device);
+  if (g_secFrames.load() && dd->swapCount.load() && info)
+    for (uint32_t i = 0; i < info->semaphoreCount; ++i) SecNoteWait(info->pValues[i]);
   return WaitSemCommon(dd, device, info, t, dd->d.WaitSemaphores);
 }
 VKAPI_ATTR VkResult VKAPI_CALL hook_WaitSemaphoresKHR(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t t) {
   DeviceData* dd = Dev(device);
+  if (g_secFrames.load() && dd->swapCount.load() && info)
+    for (uint32_t i = 0; i < info->semaphoreCount; ++i) SecNoteWait(info->pValues[i]);
   return WaitSemCommon(dd, device, info, t, dd->d.WaitSemaphoresKHR);
 }
 
@@ -4441,7 +4675,7 @@ bool WritePPM(DeviceData* dd, HostBuf& hb, VkFormat fmt, VkExtent2D e, const std
   return true;
 }
 
-void UpdateParams(DeviceData* dd, VkCommandBuffer cb, float k, int cond = -1) {
+void UpdateParams(DeviceData* dd, VkCommandBuffer cb, float k, int cond) {
   const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
   // (params[3], the projection-sample flag, belongs to the scene's passes in depth / hybrid mode)
   float data[8] = {k, Cfg().convergence, HudFactor(), 0.0f, ScreenFixFactor(), dd->sceneVpW.load(),
@@ -5371,6 +5605,13 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
         sc->statFrames / el, pairs, Cfg().skipRepeats ? " skip_repeats" : "", dd->repeatFrames.exchange(0),
         dd->patchedCount.load(), dd->skippedCount.load(), dd->depthOnlyCount.load(), Cfg().separation,
         Cfg().convergence, Cfg().stereo ? "" : " [2D]");
+    if (const uint32_t ap = g_secApplied.exchange(0)) {
+      const uint32_t mi = g_secMissed.exchange(0), sb = g_secSubmits.exchange(0);
+      Log(1, "  other device (renders, does not present): %.1f eye changes/s, %.1f presents/s with no frame of it, "
+          "%.1f submissions/s; frames identified by semaphore %.1f/s (%.1f signals/s)%s, frames never shown %.1f/s", ap / el, mi / el, sb / el,
+          g_presMatches.exchange(0) / el, g_secSignals.exchange(0) / el,
+          Cfg().secFrames ? ", each submission a frame shown in order" : "", g_secQDropped.exchange(0) / el);
+    }
   }
   sc->statFrames = 0;
   sc->statStart = now;
@@ -5717,8 +5958,54 @@ VkResult PresentAlternate(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t
                           uint32_t waitCount) {
   if (idx >= sc->v.size()) return VK_ERROR_OUT_OF_DATE_KHR;
   VImage& vi = sc->v[idx];
-  const uint64_t frame = dd->frame;
+  uint64_t frame = dd->frame;
   const bool stereoInput = Cfg().inputLayout != 0;  // every frame is a whole pair (SBS / top-bottom video)
+  // another device draws the frames (see SecondaryParamCb): this image goes to the eye its latest frame
+  // was drawn for (a frame shown twice, or two frames between presents, no longer swap the eyes)
+  if (!stereoInput && g_secFrames.load() && NowNs() - g_secLastNs.load() < 500000000LL) {
+    const uint64_t sf = g_secFrames.load();
+    if (Cfg().secFrames) {  // the oldest frame not shown yet; none: the same image again
+      int eye = -1;
+      {
+        std::lock_guard<std::mutex> ql(g_secQLock);
+        if (!g_secQueue.empty()) {
+          eye = g_secQueue.front() ? 1 : 0;
+          g_secQueue.pop_front();
+        }
+      }
+      SecTrace("A present (waits, B frame, queue eye, -, -):", int(waitCount), int(sf), eye, 0, 0);
+      if (eye < 0) {
+        ++dd->repeatFrames;
+        std::vector<VkPipelineStageFlags> st(waitCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = waitCount;
+        si.pWaitSemaphores = waits;
+        si.pWaitDstStageMask = st.data();
+        std::lock_guard<std::mutex> l(GetQueueInfo(dd, queue)->m);
+        return waitCount ? dd->d.QueueSubmit(queue, 1, &si, VK_NULL_HANDLE) : VK_SUCCESS;
+      }
+      dd->secShown = sf;
+      if (((frame & 1) != 0) != (eye == 1)) ++frame;
+    } else {
+    SecTrace("A present (waits, B frame, shown before, repeat, -):", int(waitCount), int(sf), int(dd->secShown),
+             sf == dd->secShown ? 1 : 0, 0);
+    if (sf == dd->secShown) {  // no new frame of the drawing device since the last present: the same image
+      ++dd->repeatFrames;
+      std::vector<VkPipelineStageFlags> st(waitCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};  // consume the game's semaphores
+      si.waitSemaphoreCount = waitCount;
+      si.pWaitSemaphores = waits;
+      si.pWaitDstStageMask = st.data();
+      std::lock_guard<std::mutex> l(GetQueueInfo(dd, queue)->m);
+      return waitCount ? dd->d.QueueSubmit(queue, 1, &si, VK_NULL_HANDLE) : VK_SUCCESS;
+    }
+    dd->secShown = sf;
+    // the eye of the frame this present waited for (shared timeline semaphore), else the latest frame's
+    const bool matched = int64_t(NowNs()) - g_presMatchNs.load() < 200000000LL;
+    const bool eyeRight = matched ? g_presRight.load() : g_secRight.load();
+    if (((frame & 1) != 0) != eyeRight) ++frame;
+    }
+  }
   if (Cfg().skipRepeats && !stereoInput) {
     // a present with (almost) no GPU work since the previous one shows the same image again:
     // keep the eye and the pair as they are, otherwise the eyes get out of step with the frames
@@ -5755,7 +6042,11 @@ VkResult PresentAlternate(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t
   }
   if (Cfg().zoom != sc->lastZoom) ComputeRects(sc);
   Capture cap;
-  if (right || stereoInput) BeginCapture(dd, sc, cap, frame);
+  if ((right || stereoInput) && BeginCapture(dd, sc, cap, frame) && g_secFrames.load()) {
+    g_secTrace0 = int64_t(NowNs());
+    g_secTrace = 400;
+    Log(1, "---- device order trace (Ctrl+Shift+F11):");
+  }
   if (sc->detectOn && !Is32bpp(sc->format)) {
     Log(0, "black-bar detection unavailable for swapchain format %d", sc->format);
     sc->detectOn = false;
@@ -5795,6 +6086,13 @@ VkResult PresentAlternate(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t
   // stereo parameters for the NEXT frame, ordered on the queue
   if (dd->stereoShaders) UpdateParams(dd, cb, EyeK(frame + 1));
   dd->d.EndCommandBuffer(cb);
+  {  // devices that render this game's frames without presenting them: the same eye
+    const float kn = EyeK(frame + 1);
+    uint32_t bits;
+    memcpy(&bits, &kn, 4);
+    g_secK = bits;
+    ++g_secSeq;
+  }
 
   std::vector<VkPipelineStageFlags> wstages(waitCount, ALL);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};

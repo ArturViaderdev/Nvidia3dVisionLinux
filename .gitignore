@@ -1,0 +1,5 @@
+build/
+bak-*/
+nv3d-*.tar
+nv3d-*.md5
+nv3d-*.tar.md5

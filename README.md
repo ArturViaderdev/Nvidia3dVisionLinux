@@ -30,7 +30,16 @@ Tested on Debian; the same on other ordinary distributions:
 sudo ./install-udev.sh     # once: lets your user talk to the emitter (then replug it)
 ```
 
-`install.sh` builds the layer with `g++` if it is installed (otherwise it uses the binaries included in `build/`) and installs it for your user, for both Steam installed from the distribution and Steam Flatpak.
+`install.sh` builds the layer with `g++` if it is installed (otherwise it uses the binaries included in `prebuilt/`) and installs it for your user, for both Steam installed from the distribution and Steam Flatpak.
+
+### Updating
+
+```sh
+git pull
+./install.sh
+```
+
+What you compile goes to `build/`, which is not in git, so `git pull` never finds local changes. If you cloned the repository before this change and `git pull` complains about files in `build/`, run once `git checkout -- build && git pull`.
 
 ### Bazzite and other immutable systems (not tested)
 
@@ -70,6 +79,17 @@ The firmware is saved to `~/.config/3dvision/nvstusb.fw` and the layer loads it 
 tools/set-120hz.sh             # highest resolution available at 120 Hz (e.g. 2560x1440)
 tools/set-120hz.sh DP-0 120    # or name the output / rate
 ```
+
+## Tested games
+
+Settings for these games come with the layer (`profiles/`, see *Default game profiles* under Configuration): nothing to set by hand besides the launch option.
+
+| Game | Mode | Default profile | Notes |
+|---|---|---|---|
+| Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps per eye. In heavy moments it switches to hybrid for a moment and back to replay. Sky at infinity, HUD and crosshair on the screen plane, shadows fixed. |
+| OutRun Online Arcade (recompiled) | alternate | `outrun.conf` | 60 fps per eye with the game at 120 fps (set 120 in its options and lower the resolution scale, x1.5 or x2, until it holds 120; below 120 it drops to fewer fps per eye). The game draws on one Vulkan device and shows the image on another: `secondary_frames = submit` makes each frame it draws go to its own eye, in order. |
+
+Tried another game? Send the result (see `COMPATIBILITY.md`).
 
 ## Launch options
 
@@ -128,7 +148,7 @@ Whatever the mode, the monitor always gets left, right, left, right… at its re
 - **Waits between queues**: the layer holds the signals of the frame's submissions until the second eye is replayed. A submission on another queue (DXVK's transfer / compute queue, EDF 5 every frame) that waits for one of them waits instead for a private copy of that semaphore, which the held submission signals with the same value when it finishes: the GPU order is kept and the frame can still be replayed (`waits of other submissions moved to a shadow semaphore N` in the log).
 - **Detecting a blocked game**: a frame counts as not replayable only when the game stops presenting and submitting and its threads are idle (or after 1.5 frames): a game busy computing for a few ms is left alone. While the GPU replays the previous frame, each held submission is released right after its commands have been replayed, so DXVK retires its command lists one by one, as without the layer.
 - **Occlusion queries**: the second eye's replay runs the frame's queries again, so for a while they read as not ready. The layer copies the first eye's results after its frame and answers those polls from the copy (`replay_query_cache`); a poll of a query already on the GPU waits for it right there (`replay_query_wait_ms`, 8 by default) instead of answering "not ready", and a poll of a query not on the GPU yet sleeps 0.5 ms first (`replay_query_throttle_ms`): games that spin on them (EDF 6, ~200000 polls a second) otherwise made DXVK flush a new submission on almost every poll. `replay_pending_queries = visible` (experimental) answers such polls as visible at once.
-- **`replay_skip_shadows = 1`** (per game, experimental, needs VK_EXT_conditional_rendering): shadow maps are the same for both eyes, so the second eye skips their passes (depth-only passes whose image does not have the game's aspect ratio) and samples the first eye's maps: less GPU work. A map drawn more than once per frame or written outside a pass is drawn in both eyes (the log names it). If shadows look wrong in one eye, turn it off.
+- **`replay_skip_shadows = 1`** (per game, experimental, needs VK_EXT_conditional_rendering): shadow maps are the same for both eyes, so the second eye skips their passes (depth-only passes whose image does not have the game's aspect ratio) and samples the first eye's maps: less GPU work. A map drawn more than once per frame or written outside a pass is drawn in both eyes (the log names it). If shadows look wrong in one eye, turn it off. **`unshift_shadows = 1`** (per game, EDF 5 / EDF 6): shadow maps (depth-only passes into an image that does not have the game's shape) are drawn without stereo shift: they are seen from the light, the same for both eyes. With the shift each eye had a slightly different shadow map, and in hybrid (one real eye per frame, alternating) the shadows on the ground jumped between two places.
 - Effects that advance each time they are drawn may differ slightly between the eyes.
 
 ### Depth and hybrid in detail
@@ -247,6 +267,8 @@ tools/3dvision-shader-scan  finds screen-space position rebuilds in dumped shade
 tools/3dvision-run     launcher;  tools/set-120hz.sh  monitor mode
 udev/                  udev rule (install-udev.sh)
 install.sh / install-bazzite.sh  installers (ordinary distributions / Bazzite and immutable systems, untested)
+profiles/              default settings of the tested games
+prebuilt/              included binaries, for systems without a compiler (./build.sh --prebuilt renews them); build/ is your own build, not in git
 tests/                 Vulkan test app (APP_DEPTH=1: 3D scene with depth, APP_MOVE=1, APP_STAGES=1/2: far/near cameras (2: the far one only every other second), APP_UNITY=1: upside-down 16:10 scene with bars, APP_DXVK=1/2/3: back buffer + HUD like DXVK (2: MSAA resolved in the pass, 3: MSAA drawn from secondary command buffers, as EDF 6), APP_BB10=1: 10-bit back buffer, APP_BB2=1: two back buffers in turn, APP_SHADOW=1: depth-only shadow-map pass, read back every 100 frames, APP_OCC=1/2: occlusion queries polled after each present (2: this frame's), APP_TL=1/2: DXVK-like timeline semaphore with 4 submissions per frame and a thread that waits for each value (2: the frame also waits for a held value), APP_PANEL=1: translucent HUD panel, APP_PRE=1: first back buffer draw is not the scene, APP_STAGES=3: main scene, a layer with another camera in a second depth image, main scene again (like EDF 6), APP_MENU_AT=N), sync simulation
 ```
 
@@ -286,7 +308,16 @@ Probado en Debian; igual en otras distribuciones normales:
 sudo ./install-udev.sh     # una vez: permite a tu usuario usar el emisor (luego desenchúfalo y enchúfalo)
 ```
 
-`install.sh` compila la capa con `g++` si está instalado (si no, usa los binarios incluidos en `build/`) y la instala para tu usuario, tanto para el Steam de la distribución como para Steam Flatpak.
+`install.sh` compila la capa con `g++` si está instalado (si no, usa los binarios incluidos en `prebuilt/`) y la instala para tu usuario, tanto para el Steam de la distribución como para Steam Flatpak.
+
+### Actualizar
+
+```sh
+git pull
+./install.sh
+```
+
+Lo que compilas va a `build/`, que no está en git, así que `git pull` nunca encuentra cambios locales. Si clonaste el repositorio antes de este cambio y `git pull` se queja de archivos de `build/`, ejecuta una vez `git checkout -- build && git pull`.
 
 ### Bazzite y otros sistemas inmutables (sin probar)
 
@@ -326,6 +357,17 @@ El firmware se guarda en `~/.config/3dvision/nvstusb.fw` y la capa lo carga en e
 tools/set-120hz.sh             # la mayor resolucion disponible a 120 Hz (p. ej. 2560x1440)
 tools/set-120hz.sh DP-0 120    # o indica la salida / frecuencia
 ```
+
+## Juegos probados
+
+Los ajustes de estos juegos vienen con la capa (`profiles/`, ver *Perfiles predeterminados de juegos* en Configuración): no hay que ajustar nada a mano aparte del parámetro de lanzamiento.
+
+| Juego | Modo | Perfil predeterminado | Notas |
+|---|---|---|---|
+| Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps por ojo. En momentos pesados pasa un instante a hybrid y vuelve a replay. Cielo en el infinito, HUD y mirilla en el plano de la pantalla, sombras corregidas. |
+| OutRun Online Arcade (recompilado) | alternate | `outrun.conf` | 60 fps por ojo con el juego a 120 fps (pon 120 en sus opciones y baja la escala de resolución, x1.5 o x2, hasta que aguante 120; por debajo de 120 bajan los fps por ojo). El juego dibuja en un dispositivo Vulkan y muestra la imagen en otro: `secondary_frames = submit` hace que cada fotograma que dibuja vaya a su ojo, en orden. |
+
+¿Has probado otro juego? Envía el resultado (ver `COMPATIBILITY.md`).
 
 ## Parámetros de lanzamiento
 
@@ -384,7 +426,7 @@ Sea cual sea el modo, el monitor recibe siempre izquierdo, derecho, izquierdo, d
 - **Esperas entre colas**: la capa retiene las señales de los envíos del fotograma hasta repetir el segundo ojo. Un envío en otra cola (la cola de transferencia / cómputo de DXVK, EDF 5 en cada fotograma) que espera una de ellas espera en su lugar una copia privada de ese semáforo, que el envío retenido señala con el mismo valor al terminar: se mantiene el orden en la GPU y el fotograma se puede seguir repitiendo (`waits of other submissions moved to a shadow semaphore N` en el registro).
 - **Detectar un juego bloqueado**: un fotograma cuenta como no repetible solo si el juego deja de presentar y de enviar y sus hilos están parados (o tras 1,5 fotogramas): un juego ocupado calculando unos ms se deja en paz. Mientras la GPU repite el fotograma anterior, cada envío retenido se suelta justo después de repetir sus comandos, así DXVK retira sus listas de comandos una a una, como sin la capa.
 - **Consultas de oclusión**: la repetición del segundo ojo vuelve a ejecutar las consultas del fotograma, así que durante un rato salen como no listas. La capa copia los resultados del primer ojo tras su fotograma y responde con la copia (`replay_query_cache`); una petición de una consulta que ya está en la GPU la espera allí mismo (`replay_query_wait_ms`, 8 por defecto) en vez de contestar "no lista", y una petición de una consulta que aún no está en la GPU espera antes 0,5 ms (`replay_query_throttle_ms`): los juegos que las piden sin parar (EDF 6, unas 200000 veces por segundo) hacían si no que DXVK mandara un envío nuevo casi en cada petición. `replay_pending_queries = visible` (experimental) las contesta como visibles al momento.
-- **`replay_skip_shadows = 1`** (por juego, experimental, necesita VK_EXT_conditional_rendering): los mapas de sombras son iguales para los dos ojos, así que el segundo ojo se salta sus pasadas (pasadas solo de profundidad cuya imagen no tiene la proporción del juego) y usa los mapas del primer ojo: menos trabajo de GPU. Un mapa que se dibuja más de una vez por fotograma o que se escribe fuera de una pasada se dibuja en los dos ojos (el registro lo dice). Si las sombras se ven mal en un ojo, desactívalo.
+- **`replay_skip_shadows = 1`** (por juego, experimental, necesita VK_EXT_conditional_rendering): los mapas de sombras son iguales para los dos ojos, así que el segundo ojo se salta sus pasadas (pasadas solo de profundidad cuya imagen no tiene la proporción del juego) y usa los mapas del primer ojo: menos trabajo de GPU. Un mapa que se dibuja más de una vez por fotograma o que se escribe fuera de una pasada se dibuja en los dos ojos (el registro lo dice). Si las sombras se ven mal en un ojo, desactívalo. **`unshift_shadows = 1`** (por juego, EDF 5 / EDF 6): los mapas de sombras (pasadas solo de profundidad en una imagen que no tiene la forma del juego) se dibujan sin desplazamiento estéreo: se ven desde la luz, iguales para los dos ojos. Con el desplazamiento cada ojo tenía un mapa de sombras algo distinto, y en hybrid (un ojo real por fotograma, alternando) las sombras del suelo saltaban entre dos posiciones.
 - Los efectos que avanzan cada vez que se dibujan pueden diferir un poco entre los ojos.
 
 ### Depth e hybrid en detalle
@@ -502,6 +544,8 @@ tools/3dvision-shader-scan  busca en los shaders volcados las reconstrucciones d
 tools/3dvision-run     lanzador;  tools/set-120hz.sh  modo del monitor
 udev/                  regla udev (install-udev.sh)
 install.sh / install-bazzite.sh  instaladores (distribuciones normales / Bazzite y sistemas inmutables, sin probar)
+profiles/              ajustes predeterminados de los juegos probados
+prebuilt/              binarios incluidos, para sistemas sin compilador (./build.sh --prebuilt los renueva); build/ es tu compilación, fuera de git
 tests/                 app de prueba Vulkan (APP_DEPTH=1: escena 3D con profundidad, APP_MOVE=1, APP_STAGES=1/2: cámara lejana/cercana (2: la lejana solo un segundo de cada dos), APP_UNITY=1: escena 16:10 boca abajo con bandas, APP_DXVK=1/2/3: back buffer + HUD como DXVK (2: MSAA resuelto en la pasada, 3: MSAA dibujado desde búferes de comandos secundarios, como EDF 6), APP_BB10=1: back buffer de 10 bits, APP_BB2=1: dos back buffers por turnos, APP_SHADOW=1: pasada de mapa de sombras solo de profundidad, leída cada 100 fotogramas, APP_OCC=1/2: consultas de oclusión leídas tras cada present (2: las de ese fotograma), APP_TL=1/2: semáforo timeline como DXVK con 4 envíos por fotograma y un hilo que espera cada valor (2: el fotograma espera además un valor retenido), APP_PANEL=1: panel de HUD translúcido, APP_PRE=1: el primer dibujo en el back buffer no es la escena, APP_STAGES=3: escena principal, una capa con otra cámara en una segunda imagen de profundidad, escena principal otra vez (como EDF 6), APP_MENU_AT=N), simulación de la sincronización
 ```
 

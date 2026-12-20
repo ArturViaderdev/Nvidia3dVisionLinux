@@ -47,6 +47,7 @@ struct Config {
   int hudSplit = 0;
   bool flatMenus = false;
   bool depthNearest = false;
+  bool unshiftShadows = false;  // unshift_shadows = 1: shadow-map passes (depth only, not the game's shape) without stereo shift
   bool hud3d = false;   // hud_3d = 1: with hud_separation, perspective draws over the finished scene keep their depth
   bool skyFar = false;  // sky_far = 1: full-screen layers on the far plane (a flat sky) infinitely far
   bool stream = true;          // live streaming through gamestreamd (gamecapture): connect when it runs
@@ -54,6 +55,7 @@ struct Config {
   // occlusion queries (light / flare visibility): 0 normal, 1 never "hidden" (each eye sees the
   // scene from its own side: a light seen by one eye only went on / off per eye, e.g. Serious Sam Fusion)
   int occlusionVisible = 0;
+  int secFrames = 0;  // secondary_frames: 0 = one frame per present, 1 = each submission a frame, in order
   // replay: the second eye skips the shadow-map passes (depth-only, not the game's aspect) and uses
   // the first eye's maps (experimental, per game)
   bool replaySkipShadows = false;
