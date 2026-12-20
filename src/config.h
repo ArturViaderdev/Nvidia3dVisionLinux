@@ -78,6 +78,7 @@ struct Config {
   // replay: an occlusion query of the same frame that is not ready yet reads as visible (no polling;
   // experimental: EDF 6 then culled its mountains or stuttered more)
   bool replayPendingVisible = false;
+  bool replayUploadsFallback = false;  // replay_uploads = fallback
   bool traceReadback = false;  // log the image -> buffer copies the game makes (what it reads back)
   bool dumpShaders = false;    // save every shader (SPIR-V) the game creates to ~/.cache/3dvision/shaders/<game>
   int fixShadows = 2;          // screen-space position rebuilds corrected (Unreal shadows): 0 off, 1 on, 2 auto

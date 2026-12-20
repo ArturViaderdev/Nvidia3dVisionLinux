@@ -87,6 +87,7 @@ Settings for these games come with the layer (`profiles/`, see *Default game pro
 | Game | Mode | Default profile | Notes |
 |---|---|---|---|
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps per eye. In heavy moments it switches to hybrid for a moment and back to replay. Sky at infinity, HUD and crosshair on the screen plane, shadows fixed. |
+| Earth Defense Force 5 | replay | `EDF5.exe.conf` | 60 fps per eye. Set the game's resolution to the same as the screen (e.g. 2560x1440), otherwise the HUD looks double. Where the game loads new pieces of the scenery it uploads data on a second GPU queue: those frames go in hybrid (`replay_uploads = fallback`), so the right eye never loses buildings; there the frame rate can dip a little. Sky at infinity, shadows fixed, lights in both eyes. |
 | Burnout Revenge (Xerenge, recompiled) | replay | `burnout.conf` | Perfect in replay: full fps in both eyes, no glitches. |
 
 Tried another game? Send the result (see `COMPATIBILITY.md`).
@@ -365,6 +366,7 @@ Los ajustes de estos juegos vienen con la capa (`profiles/`, ver *Perfiles prede
 | Juego | Modo | Perfil predeterminado | Notas |
 |---|---|---|---|
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps por ojo. En momentos pesados pasa un instante a hybrid y vuelve a replay. Cielo en el infinito, HUD y mirilla en el plano de la pantalla, sombras corregidas. |
+| Earth Defense Force 5 | replay | `EDF5.exe.conf` | 60 fps por ojo. Pon la resolución del juego igual que la de la pantalla (por ejemplo 2560x1440); si no, el HUD se ve doble. Donde el juego carga piezas nuevas del escenario sube datos por una segunda cola de la gráfica: esos fotogramas van en hybrid (`replay_uploads = fallback`) y el ojo derecho nunca pierde edificios; ahí los fps pueden bajar un poco. Cielo en el infinito, sombras corregidas, luces en los dos ojos. |
 | Burnout Revenge (Xerenge, recompilado) | replay | `burnout.conf` | Perfecto en replay: todos los fps en los dos ojos, sin fallos. |
 
 ¿Has probado otro juego? Envía el resultado (ver `COMPATIBILITY.md`).

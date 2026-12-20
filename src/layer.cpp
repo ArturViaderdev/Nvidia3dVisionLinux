@@ -375,6 +375,7 @@ struct DeviceData {
   std::unordered_map<VkSemaphore, Shadow> shadowSems;
   std::atomic<uint32_t> waitsRedirected{0};
   std::vector<VkFence> heldFences;
+  std::atomic<uint32_t> uploadAborts{0};  // frames not replayed: replay_uploads = fallback
   bool recMono = false;                       // replay impossible this frame (app needed a signal early)
   std::mutex semLock;
   std::unordered_set<VkSemaphore> timelineSems;
@@ -588,6 +589,8 @@ std::deque<bool> g_secQueue;
 std::atomic<uint32_t> g_secQDropped{0};
 // Ctrl+Shift+F11 with another drawing device: the order of its submissions and the presents, to find
 // where its frames begin and end
+std::atomic<uint32_t> g_dgCond{0}, g_dgIndirect{0}, g_dgDispInd{0}, g_dgQBegin{0}, g_dgQReset{0}, g_dgHostReset{0},
+    g_dgQCopy{0}, g_dgQCopyNotForced{0}, g_dgDispatch{0};
 std::atomic<int> g_secTrace{0};
 std::atomic<int64_t> g_secTrace0{0};
 void SecTrace(const char* what, int a, int b, int c, int d, int e) {
@@ -622,6 +625,7 @@ void SecNoteWait(uint64_t v) {
   ++g_presMatches;
 }
 // (stats: frames of the other device that got the next eye, presents it skipped, submissions)
+std::atomic<uint32_t> g_dgRerecorded{0}, g_dgSecondary{0}, g_dgXfb{0}, g_dgXfbResume{0}, g_dgByteCount{0}, g_dgDispatchN{0}, g_dgBufCopy{0};
 std::atomic<uint32_t> g_secApplied{0}, g_secMissed{0}, g_secSubmits{0};
 
 DeviceData* Dev(const void* h) {
@@ -1778,6 +1782,7 @@ void AfterColorPass(TlsCb& t, VkCommandBuffer cb) {
 // the pass's draws are in secondary command buffers (D3D11 games on DXVK may record them on worker
 // threads): the first one with draws is the scene; the pass is split after it, as after a first draw
 VKAPI_ATTR void VKAPI_CALL hook_CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer* cbs) {
+  g_dgSecondary += n;
   TlsCb& t = CbState(cb);
   DeviceData* dd = t.dd;
   CbDepth* st = t.st;
@@ -1990,6 +1995,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBi
   t.dd->d.CmdBindPipeline(cb, bp, p);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+  ++g_dgDispatchN;
   TlsCb& t = CbState(cb);
   if (t.dd->traceFrames.load() > 0)
     Log(1, "  dispatch %ux%ux%u %s", x, y, z, PipeDesc(t.dd, t.st->traceCompute).c_str());
@@ -2275,10 +2281,16 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_GetQueryPoolResults(VkDevice device, VkQuery
   DeviceData* dd = Dev(device);
   VkResult r = dd->d.GetQueryPoolResults(device, p, first, count, size, data, stride, flags);
   if ((r != VK_SUCCESS && r != VK_NOT_READY) || !data || !IsOcclusionPool(dd, p)) return r;
-  if (r == VK_NOT_READY && dd->replay && !(flags & VK_QUERY_RESULT_WAIT_BIT)) {
-    ++dd->occPolls;
-    if (Cfg().replayQueryCache && QcServe(dd, p, first, count, size, data, stride, flags)) return VK_SUCCESS;
-    if (Cfg().replayQueryWaitUs > 0) {
+  // hybrid (also replay_fallback's) with occlusion_queries = visible and replay_pending_queries =
+  // visible: a query not ready yet is answered "visible" at once too. Every "not ready" makes DXVK
+  // flush a submission, which splits the scene's passes, and hybrid copies the depth at the end of
+  // each one (EDF 5: 20-30 copies a frame, the frame rate fell to ~45)
+  const bool pendingVisible = r == VK_NOT_READY && !dd->replay && dd->depthMode && Cfg().replayPendingVisible &&
+                              Cfg().occlusionVisible && Cfg().stereo && !(flags & VK_QUERY_RESULT_WAIT_BIT);
+  if (r == VK_NOT_READY && (dd->replay || pendingVisible) && !(flags & VK_QUERY_RESULT_WAIT_BIT)) {
+    if (dd->replay) ++dd->occPolls;
+    if (dd->replay && Cfg().replayQueryCache && QcServe(dd, p, first, count, size, data, stride, flags)) return VK_SUCCESS;
+    if (dd->replay && Cfg().replayQueryWaitUs > 0) {
       int w = QcWait(dd, device, p, first, count, size, data, stride, flags);
       if (w == 0 && Cfg().replayQueryThrottleUs > 0) {
         // not on the GPU yet: a game thread spinning on it (EDF 6: ~200000 polls a second) makes
@@ -2341,11 +2353,15 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdCopyQueryPoolResults(VkCommandBuffer cb, VkQu
   TlsCb& t = CbState(cb);
   DeviceData* dd = t.dd;
   dd->d.CmdCopyQueryPoolResults(cb, p, first, count, dst, off, stride, flags);
+  g_dgQCopy += count;
   if (!Cfg().occlusionVisible || !Cfg().stereo || !count || !IsOcclusionPool(dd, p)) return;
   // on the GPU (predication / conditional rendering): every value and availability word becomes 1
   VkDeviceSize bytes = stride * (count - 1) + ((flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4) *
                                                   ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
-  if ((off & 3) || (bytes & 3)) return;
+  if ((off & 3) || (bytes & 3)) {
+    g_dgQCopyNotForced += count;
+    return;
+  }
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2363,6 +2379,129 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdCopyQueryPoolResults(VkCommandBuffer cb, VkQu
 // for the replay: the frame could not be replayed. The layer copies the first eye's results right
 // after its frame (cb A of the present) and answers such polls from that copy.
 // ------------------------------------------------------------------------------------
+// diagnostics of what a frame contains that the second eye's replay could see differently
+PFN_vkCmdBeginConditionalRenderingEXT g_nextCond = nullptr;
+PFN_vkCmdResetQueryPool g_nextCmdReset = nullptr;
+PFN_vkResetQueryPool g_nextHostReset = nullptr, g_nextHostResetExt = nullptr;
+PFN_vkCmdBeginQuery g_nextBeginQuery = nullptr;
+PFN_vkCmdDispatchIndirect g_nextDispInd = nullptr;
+PFN_vkCmdBeginTransformFeedbackEXT g_nextXfb = nullptr;
+PFN_vkCmdDrawIndirectByteCountEXT g_nextByteCount = nullptr;
+VKAPI_ATTR void VKAPI_CALL hook_CmdBeginTransformFeedbackEXT(VkCommandBuffer cb, uint32_t first, uint32_t n,
+                                                            const VkBuffer* bufs, const VkDeviceSize* offs) {
+  ++g_dgXfb;
+  if (bufs)
+    for (uint32_t i = 0; i < n; ++i)
+      if (bufs[i]) ++g_dgXfbResume;
+  if (g_nextXfb) g_nextXfb(cb, first, n, bufs, offs);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndirectByteCountEXT(VkCommandBuffer cb, uint32_t ic, uint32_t fi, VkBuffer b,
+                                                           VkDeviceSize o, uint32_t co, uint32_t st) {
+  ++g_dgByteCount;
+  if (g_nextByteCount) g_nextByteCount(cb, ic, fi, b, o, co, st);
+}
+PFN_vkCmdSetEvent2 g_nextSetEvent2 = nullptr, g_nextSetEvent2KHR = nullptr;
+PFN_vkGetEventStatus g_nextGetEventStatus = nullptr;
+PFN_vkCmdSetEvent g_nextSetEvent = nullptr;
+void DiagLoad(DeviceData* dd) {
+  auto g = dd->d.GetDeviceProcAddr;
+  g_nextCond = (PFN_vkCmdBeginConditionalRenderingEXT)g(dd->device, "vkCmdBeginConditionalRenderingEXT");
+  g_nextCmdReset = (PFN_vkCmdResetQueryPool)g(dd->device, "vkCmdResetQueryPool");
+  g_nextHostReset = (PFN_vkResetQueryPool)g(dd->device, "vkResetQueryPool");
+  g_nextHostResetExt = (PFN_vkResetQueryPool)g(dd->device, "vkResetQueryPoolEXT");
+  g_nextBeginQuery = (PFN_vkCmdBeginQuery)g(dd->device, "vkCmdBeginQuery");
+  g_nextDispInd = (PFN_vkCmdDispatchIndirect)g(dd->device, "vkCmdDispatchIndirect");
+  g_nextXfb = (PFN_vkCmdBeginTransformFeedbackEXT)g(dd->device, "vkCmdBeginTransformFeedbackEXT");
+  g_nextByteCount = (PFN_vkCmdDrawIndirectByteCountEXT)g(dd->device, "vkCmdDrawIndirectByteCountEXT");
+  g_nextSetEvent = (PFN_vkCmdSetEvent)g(dd->device, "vkCmdSetEvent");
+  g_nextSetEvent2 = (PFN_vkCmdSetEvent2)g(dd->device, "vkCmdSetEvent2");
+  g_nextSetEvent2KHR = (PFN_vkCmdSetEvent2)g(dd->device, "vkCmdSetEvent2KHR");
+  g_nextGetEventStatus = (PFN_vkGetEventStatus)g(dd->device, "vkGetEventStatus");
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT* i) {
+  ++g_dgCond;
+  if (g_nextCond) g_nextCond(cb, i);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdResetQueryPool(VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n) {
+  g_dgQReset += n;
+  if (g_nextCmdReset) g_nextCmdReset(cb, p, f, n);
+}
+std::atomic<bool> g_hostQueryReset{false};
+VKAPI_ATTR void VKAPI_CALL hook_ResetQueryPool(VkDevice d, VkQueryPool p, uint32_t f, uint32_t n) {
+  g_dgHostReset += n;
+  g_hostQueryReset = true;
+  if (g_nextHostReset) g_nextHostReset(d, p, f, n);
+}
+VKAPI_ATTR void VKAPI_CALL hook_ResetQueryPoolEXT(VkDevice d, VkQueryPool p, uint32_t f, uint32_t n) {
+  g_dgHostReset += n;
+  g_hostQueryReset = true;
+  if (g_nextHostResetExt) g_nextHostResetExt(d, p, f, n);
+  else if (g_nextHostReset) g_nextHostReset(d, p, f, n);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags fl) {
+  ++g_dgQBegin;
+  if (g_nextBeginQuery) g_nextBeginQuery(cb, p, q, fl);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
+  ++g_dgDispInd;
+  if (g_nextDispInd) g_nextDispInd(cb, b, o);
+}
+
+// ------------------------------------------------------------------------------------
+// Replay: GPU events of the game (D3D11 event queries in DXVK: vkCmdSetEvent + vkGetEventStatus).
+// Both eyes go to the GPU together at the present, the first eye's commands set the event, and the
+// game saw it "done" while the second eye was still drawing: it wrote its next data (instance
+// buffers it rewrites in turns) over what the second eye was about to read. EDF 5: pieces of
+// buildings missing in the right eye at some angles. An event set by a replayed frame reads "not
+// set" until both eyes of that frame have finished.
+// ------------------------------------------------------------------------------------
+std::mutex g_evLock;
+std::unordered_map<VkEvent, uint64_t> g_evFrame;  // event -> frame whose commands set it
+struct EvSub { uint64_t frame = 0; VkFence fence = VK_NULL_HANDLE; };
+EvSub g_evSubs[8];
+uint64_t g_evLastReplay = 0, g_evDone = 0;
+std::atomic<uint32_t> g_evHeld{0};
+void EvNote(DeviceData* dd, VkEvent e) {
+  if (!dd->replay) return;
+  std::lock_guard<std::mutex> l(g_evLock);
+  if (g_evFrame.size() > 4096) g_evFrame.clear();
+  g_evFrame[e] = dd->frame;
+}
+void EvReplaySubmitted(uint64_t frame, VkFence fence) {
+  std::lock_guard<std::mutex> l(g_evLock);
+  g_evSubs[frame % 8] = {frame, fence};
+  g_evLastReplay = std::max(g_evLastReplay, frame);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdSetEvent(VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags m) {
+  EvNote(Dev(cb), e);
+  if (g_nextSetEvent) g_nextSetEvent(cb, e, m);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdSetEvent2(VkCommandBuffer cb, VkEvent e, const VkDependencyInfo* di) {
+  EvNote(Dev(cb), e);
+  if (g_nextSetEvent2) g_nextSetEvent2(cb, e, di);
+}
+VKAPI_ATTR void VKAPI_CALL hook_CmdSetEvent2KHR(VkCommandBuffer cb, VkEvent e, const VkDependencyInfo* di) {
+  EvNote(Dev(cb), e);
+  if (g_nextSetEvent2KHR) g_nextSetEvent2KHR(cb, e, di);
+  else if (g_nextSetEvent2) g_nextSetEvent2(cb, e, di);
+}
+VKAPI_ATTR VkResult VKAPI_CALL hook_GetEventStatus(VkDevice device, VkEvent e) {
+  DeviceData* dd = Dev(device);
+  VkResult r = g_nextGetEventStatus ? g_nextGetEventStatus(device, e) : VK_EVENT_SET;
+  if (r != VK_EVENT_SET || !dd->replay) return r;
+  std::lock_guard<std::mutex> l(g_evLock);
+  auto it = g_evFrame.find(e);
+  if (it == g_evFrame.end()) return r;
+  const uint64_t f = it->second;
+  if (f <= g_evDone || f > g_evLastReplay) return r;  // done, or a frame that was not replayed
+  for (auto& s : g_evSubs)  // (frames finish in order: the newest finished one counts for all before)
+    if (s.fence && s.frame > g_evDone && dd->d.GetFenceStatus(dd->device, s.fence) == VK_SUCCESS)
+      g_evDone = std::max(g_evDone, s.frame);
+  if (f <= g_evDone) return r;
+  ++g_evHeld;
+  return VK_EVENT_RESET;
+}
+
 void QcLoad(DeviceData* dd) {
   auto g = dd->d.GetDeviceProcAddr;
   dd->qcCreateEvent = (PFN_vkCreateEvent)g(dd->device, "vkCreateEvent");
@@ -2371,6 +2510,7 @@ void QcLoad(DeviceData* dd) {
   dd->qcResetEvent = (PFN_vkResetEvent)g(dd->device, "vkResetEvent");
   dd->qcCmdSetEvent = (PFN_vkCmdSetEvent)g(dd->device, "vkCmdSetEvent");
   dd->qcCmdEndQuery = (PFN_vkCmdEndQuery)g(dd->device, "vkCmdEndQuery");
+  DiagLoad(dd);
   dd->qcOk = dd->qcCreateEvent && dd->qcDestroyEvent && dd->qcGetEventStatus && dd->qcResetEvent &&
              dd->qcCmdSetEvent && dd->qcCmdEndQuery && dd->d.CmdCopyQueryPoolResults;
 }
@@ -2502,6 +2642,37 @@ void QcRecordCopies(DeviceData* dd, VkCommandBuffer cb) {
   dd->qcCmdSetEvent(cb, s.ev, VK_PIPELINE_STAGE_TRANSFER_BIT);
   s.frame = f + 1;
   s.pending = true;
+}
+// cb A of a replayed present: games that reset their queries from the CPU (vkResetQueryPool: EDF 5,
+// DXVK) reset them only once, before the first eye. The second eye's replay begins them again
+// without a reset, which Vulkan does not allow: on NVIDIA that eye lost objects (orange holes)
+// and got its ground all in shadow. Reset here the queries this frame used, after the first eye.
+uint32_t g_replayQueryResets = 0;
+void QcResetForReplay(DeviceData* dd, VkCommandBuffer cb) {
+  if (!dd->qcOk || !g_nextCmdReset || !g_hostQueryReset.load()) return;
+  std::lock_guard<std::mutex> l(dd->qcLock);
+  const uint64_t f = dd->frame;
+  bool barrier = false;
+  for (auto& [p, pl] : dd->qcPools) {
+    if (pl.usedFrame != f) continue;
+    uint32_t q = pl.lo;
+    while (q <= pl.hi && q < pl.endFrame.size()) {
+      if (pl.endFrame[q] != f + 1) { ++q; continue; }
+      uint32_t e = q;
+      while (e + 1 <= pl.hi && e + 1 < pl.endFrame.size() && pl.endFrame[e + 1] == f + 1) ++e;
+      if (!barrier) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                 &mb, 0, nullptr, 0, nullptr);
+        barrier = true;
+      }
+      g_nextCmdReset(cb, p, q, e - q + 1);
+      g_replayQueryResets += e - q + 1;
+      q = e + 1;
+    }
+  }
 }
 // a poll of occlusion queries that are not ready: answer from the first eye's copy if it holds
 // their latest results. Returns true if every query was answered.
@@ -2646,6 +2817,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, 
   BeforeDraw(t, cb);
   TraceDraw(t);
   t.st->draws += std::max(1u, n);
+  ++g_dgIndirect;
   t.dd->d.CmdDrawIndirect(cb, b, o, n, s);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n,
@@ -2654,6 +2826,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuf
   BeforeDraw(t, cb);
   TraceDraw(t);
   t.st->draws += std::max(1u, n);
+  ++g_dgIndirect;
   t.dd->d.CmdDrawIndexedIndirect(cb, b, o, n, s);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cbuf,
@@ -2662,6 +2835,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffe
   BeforeDraw(t, cb);
   TraceDraw(t);
   t.st->draws += 8;  // count unknown on the CPU
+  ++g_dgIndirect;
   t.dd->d.CmdDrawIndirectCount(cb, b, o, cbuf, co, mx, s);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o,
@@ -2670,6 +2844,7 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, 
   BeforeDraw(t, cb);
   TraceDraw(t);
   t.st->draws += 8;
+  ++g_dgIndirect;
   t.dd->d.CmdDrawIndexedIndirectCount(cb, b, o, cbuf, co, mx, s);
 }
 
@@ -3561,6 +3736,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
         if (anyHeld) all = false;
       }
     }
+    // replay_uploads = fallback: another queue (DXVK's uploads on the transfer queue) waits for this
+    // frame's earlier work and then rewrites data that work used: the second eye's replay would
+    // read the new data where the first eye read the old (EDF 5: pieces of buildings and ground
+    // missing in the right eye). Such a frame is not replayed (replay_fallback decides how it goes).
+    if (all && Cfg().replayUploadsFallback && q != dd->gfxQueue) {
+      all = false;
+      ++dd->uploadAborts;
+    }
     if (all) {
       rw.assign(s, s + n);
       rwTl.resize(n);
@@ -3710,6 +3893,14 @@ VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo
         const auto& ws = s[i].pWaitSemaphoreInfos[w];
         if (HeldLocked(dd, ws.semaphore, ws.value) && !RedirectableLocked(dd, ws.semaphore, ws.value)) all = false;
       }
+    // replay_uploads = fallback: another queue (DXVK's uploads on the transfer queue) waits for this
+    // frame's earlier work and then rewrites data that work used: the second eye's replay would
+    // read the new data where the first eye read the old (EDF 5: pieces of buildings and ground
+    // missing in the right eye). Such a frame is not replayed (replay_fallback decides how it goes).
+    if (all && Cfg().replayUploadsFallback && q != dd->gfxQueue) {
+      all = false;
+      ++dd->uploadAborts;
+    }
     if (all) {
       rw.assign(s, s + n);
       rwWaits.resize(n);
@@ -4028,6 +4219,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_BeginCommandBuffer(VkCommandBuffer cb, const
   }
   // (replay_fallback: also while in hybrid, the command buffers may be replayed once back in replay)
   if (!dd->replay && !dd->warmupPending && !dd->replayHybrid) return dd->d.BeginCommandBuffer(cb, bi);
+  if (dd->replay) {  // diagnostics: a command buffer re-recorded while its frame waits for the replay
+    std::unique_lock<std::mutex> rl(dd->recLock, std::try_to_lock);
+    if (rl.owns_lock() && std::find(dd->recCbs.begin(), dd->recCbs.end(), cb) != dd->recCbs.end()) ++g_dgRerecorded;
+  }
   VkCommandBufferBeginInfo b = *bi;  // the frame is submitted twice (also during the warm-up:
                                      // command buffers recorded then may be submitted in replay)
   b.flags &= ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -5517,6 +5712,18 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
     }
   }
   {  // occlusion queries read by the game, and how many said "hidden"
+    if (dd->replay || Cfg().mode == 1) {
+      const double fr = std::max(1.0, el * 60.0);
+      Log(1, "  frame contents (per frame, approx.): conditional rendering %.1f, indirect draws %.1f, indirect "
+          "dispatches %.1f, queries begun %.1f, reset in command buffers %.1f, reset by the CPU %.1f, query results "
+          "copied on the GPU %.1f (not forced visible %.1f), reset again for the second eye %.1f, GPU events held for the second eye %.1f/s, command buffers re-recorded before their replay %u, secondary command buffers executed %.1f, stream-out begun %.1f (resuming a counter %.1f), stream-out draws %.1f, compute dispatches %.1f", g_dgCond.exchange(0) / fr, g_dgIndirect.exchange(0) / fr,
+          g_dgDispInd.exchange(0) / fr, g_dgQBegin.exchange(0) / fr, g_dgQReset.exchange(0) / fr,
+          g_dgHostReset.exchange(0) / fr, g_dgQCopy.exchange(0) / fr, g_dgQCopyNotForced.exchange(0) / fr,
+          g_replayQueryResets / fr, g_evHeld.exchange(0) / std::max(el, 0.001), g_dgRerecorded.exchange(0),
+          g_dgSecondary.exchange(0) / fr, g_dgXfb.exchange(0) / fr, g_dgXfbResume.exchange(0) / fr,
+          g_dgByteCount.exchange(0) / fr, g_dgDispatchN.exchange(0) / fr);
+      g_replayQueryResets = 0;
+    }
     uint64_t n = dd->occReads.exchange(0), z = dd->occZero.exchange(0);
     if (n && dd->occLogTick++ % 12 == 0) {  // first time, then every minute
       Log(1, "occlusion queries: %.0f read/s, %.0f%% hidden%s", n / el, 100.0 * double(z) / double(n),
@@ -5566,12 +5773,12 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
              "when a frame could not be; occlusion polls not ready %u, answered from the first eye %u, "
              "waited for %u (%.1f ms, %u too slow), slowed down %u, answered visible %u; game blocked: %u seen idle, "
              "%u after 1.5 frames, %u times busy (not blocked); given up near DXVK's limit (%u) %u; waits of other "
-             "submissions moved to a shadow semaphore %u; usual pause between submissions %.1f ms",
+             "submissions moved to a shadow semaphore %u; frames not replayed because another queue rewrote their data %u; usual pause between submissions %.1f ms",
           rf ? double(dd->subsReplayed) / rf : 0.0, mf ? double(dd->subsAborted) / mf : 0.0, dd->subsAbortMax,
           mf ? double(dd->cbsAborted) / mf : 0.0, dd->occPolls.load(), dd->qcServed.load(), dd->qcWaited.load(),
           dd->qcWaitUs.load() / 1000.0, dd->qcWaitFail.load(), dd->qcThrottled.load(), dd->qcVisible.load(),
           dd->abortQuick.exchange(0), dd->abortLimit.exchange(0), dd->abortBusySpared.exchange(0), dd->queueCap,
-          dd->capAborts.exchange(0), dd->waitsRedirected.exchange(0), dd->submitGapNs.load() / 1e6);
+          dd->capAborts.exchange(0), dd->waitsRedirected.exchange(0), dd->uploadAborts.exchange(0), dd->submitGapNs.load() / 1e6);
     }
     {
       dd->occPolls = 0;
@@ -6704,6 +6911,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   }
   if (doReplay) {
     if (Cfg().replayQueryCache) QcRecordCopies(dd, a);  // the first eye's occlusion query results
+    QcResetForReplay(dd, a);  // (queries reset from the CPU: again for the second eye)
     UpdateParams(dd, a, ReplayEyeK(dd, 1), 0);  // right eye (replay_skip_shadows: skip the shadow passes)
     FullBarrier(dd, a);
   }
@@ -6786,6 +6994,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
     std::lock_guard<std::mutex> l(qi->m);
     VkResult sr = doReplay ? dd->d.QueueSubmit(queue, uint32_t(rs.size()), rs.data(), vi.fence)
                            : dd->d.QueueSubmit(queue, nsi, si, vi.fence);
+    if (doReplay && sr == VK_SUCCESS) EvReplaySubmitted(dd->frame, vi.fence);
     VkSubmitInfo e{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     if (sr == VK_SUCCESS) sr = dd->d.QueueSubmit(queue, 1, &e, written);
     ReleaseHeldLocked(dd, queue);
@@ -7186,7 +7395,9 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdCopyBufferToImageSS(VkCommandBuffer cb, VkBuf
   X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define REPLAY_HOOKS(X) \
   X(WaitForFences) X(WaitSemaphores) X(WaitSemaphoresKHR) X(CreateSemaphore) X(DestroySemaphore) X(BeginCommandBuffer) \
-  X(CmdEndQuery)
+  X(CmdEndQuery) X(CmdBeginConditionalRenderingEXT) X(CmdResetQueryPool) X(ResetQueryPool) X(ResetQueryPoolEXT) \
+  X(CmdBeginQuery) X(CmdDispatchIndirect) X(CmdSetEvent) X(CmdSetEvent2) X(CmdSetEvent2KHR) X(GetEventStatus) \
+  X(CmdBeginTransformFeedbackEXT) X(CmdDrawIndirectByteCountEXT)
 #define DEPTH_HOOKS(X)                                                                            \
   X(CreateImage) X(DestroyImage) X(CreateImageView) X(DestroyImageView) X(CmdBeginRendering)     \
   X(CmdBeginRenderingKHR) X(CmdEndRendering) X(CmdEndRenderingKHR) X(CmdBeginRenderPass)         \
