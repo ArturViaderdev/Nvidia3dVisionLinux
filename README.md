@@ -87,7 +87,6 @@ Settings for these games come with the layer (`profiles/`, see *Default game pro
 | Game | Mode | Default profile | Notes |
 |---|---|---|---|
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps per eye. In heavy moments it switches to hybrid for a moment and back to replay. Sky at infinity, HUD and crosshair on the screen plane, shadows fixed. |
-| OutRun Online Arcade (recompiled) | alternate | `outrun.conf` | 60 fps per eye with the game at 120 fps (set 120 in its options and lower the resolution scale, x1.5 or x2, until it holds 120; below 120 it drops to fewer fps per eye). The game draws on one Vulkan device and shows the image on another: `secondary_frames = submit` makes each frame it draws go to its own eye, in order. |
 | Burnout Revenge (Xerenge, recompiled) | replay | `burnout.conf` | Perfect in replay: full fps in both eyes, no glitches. |
 
 Tried another game? Send the result (see `COMPATIBILITY.md`).
@@ -366,7 +365,6 @@ Los ajustes de estos juegos vienen con la capa (`profiles/`, ver *Perfiles prede
 | Juego | Modo | Perfil predeterminado | Notas |
 |---|---|---|---|
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps por ojo. En momentos pesados pasa un instante a hybrid y vuelve a replay. Cielo en el infinito, HUD y mirilla en el plano de la pantalla, sombras corregidas. |
-| OutRun Online Arcade (recompilado) | alternate | `outrun.conf` | 60 fps por ojo con el juego a 120 fps (pon 120 en sus opciones y baja la escala de resolución, x1.5 o x2, hasta que aguante 120; por debajo de 120 bajan los fps por ojo). El juego dibuja en un dispositivo Vulkan y muestra la imagen en otro: `secondary_frames = submit` hace que cada fotograma que dibuja vaya a su ojo, en orden. |
 | Burnout Revenge (Xerenge, recompilado) | replay | `burnout.conf` | Perfecto en replay: todos los fps en los dos ojos, sin fallos. |
 
 ¿Has probado otro juego? Envía el resultado (ver `COMPATIBILITY.md`).
