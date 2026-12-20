@@ -156,6 +156,10 @@ sky_far = 0
 # lejanos despues de la escena, en el back buffer (EDF 6). 0 = todo lo de despues de la escena, plano
 hud_3d = 0
 
+# Mapas de sombras (pasadas solo de profundidad con otra forma que la imagen del juego) sin desplazamiento
+# estereo (1): son iguales para los dos ojos. Para sombras que saltan entre dos posiciones (EDF 5/6)
+unshift_shadows = 0
+
 # Consultas de oclusion (luces / destellos encendidos en un solo ojo, p. ej. Serious Sam Fusion):
 # visible = todas dicen "visible" (las dos imagenes tienen la luz); normal = como las da la GPU
 occlusion_queries = normal
