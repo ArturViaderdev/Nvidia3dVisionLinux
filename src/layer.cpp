@@ -43,6 +43,7 @@
 #include <cstring>
 #include <memory>
 #include <map>
+#include <set>
 #include <mutex>
 #include <tuple>
 #include <string>
@@ -215,6 +216,7 @@ struct Swapchain {
   int writing = -1;              // pair being filled (alternate mode: between L and R frames)
   int replayLast = -1;           // replay: the slot of the last pair written
   int monoRun = 0;               // replay: frames in a row that could not be replayed
+  uint64_t hudPrevFrame = 0;     // hud_sync: frame + 1 whose image (the left eye) is kept in work + 5 px
   int halfSlot = -1;             // replay_2d_frames = alternate: pair with only its left eye (from a frame
                                  // that could not be replayed), the next frame gives the right eye
   int busy[kSlots] = {};         // presenter copies in flight that read the pair
@@ -376,6 +378,7 @@ struct DeviceData {
   std::atomic<uint32_t> waitsRedirected{0};
   std::vector<VkFence> heldFences;
   VkPipelineStageFlags flagReaders = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  std::atomic<uint32_t> hudSyncs{0};  // hud_sync: right eyes given the left eye's HUD
   std::atomic<uint32_t> uploadAborts{0};  // frames not replayed: replay_uploads = fallback
   bool recMono = false;                       // replay impossible this frame (app needed a signal early)
   std::mutex semLock;
@@ -532,7 +535,7 @@ struct DeviceData {
   std::atomic<uint32_t> depthCopies{0};
   std::atomic<bool> loggedRenderPass{false};
   VkPipelineLayout synthLayout = VK_NULL_HANDLE;
-  VkPipeline synthPipe[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkPipeline synthPipe[5] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
   // projection of each scene stage (calibGroup): z_ndc = A + B / w
   struct Proj {
     float A = 0, B = 0;
@@ -1064,9 +1067,10 @@ bool InitDepthMode(DeviceData* dd) {
   plci.pushConstantRangeCount = 1;
   plci.pPushConstantRanges = &pcr;
   if (dd->d.CreatePipelineLayout(dd->device, &plci, nullptr, &dd->synthLayout) != VK_SUCCESS) return false;
-  const uint32_t* code[3] = {kDepthSplatSpv, kDepthResolveSpv, kDepthMatchSpv};
-  const size_t size[3] = {sizeof(kDepthSplatSpv), sizeof(kDepthResolveSpv), sizeof(kDepthMatchSpv)};
-  for (int i = 0; i < 3; ++i) {
+  const uint32_t* code[5] = {kDepthSplatSpv, kDepthResolveSpv, kDepthMatchSpv, kHudMatchSpv, kHudSyncSpv};
+  const size_t size[5] = {sizeof(kDepthSplatSpv), sizeof(kDepthResolveSpv), sizeof(kDepthMatchSpv),
+                          sizeof(kHudMatchSpv), sizeof(kHudSyncSpv)};
+  for (int i = 0; i < 5; ++i) {
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = size[i];
     smci.pCode = code[i];
@@ -1150,6 +1154,7 @@ struct CbDepth {
   std::vector<uint64_t> ssKeys;   // shadow passes (image / layer / mip) cleared in this command buffer
   int flag = -1;        // params.flags last set in this command buffer (-1: not yet)
   bool shadowPass = false;  // unshift_shadows: this pass draws a shadow map without stereo shift
+  bool shadowFlag = false;  // params.flags left at NoShift after a shadow map (reset by the next other pass)
   // the scene depth to copy: copied once per stage, just before the game clears it for the next stage
   // or when the command buffer ends (not after every pass: EDF 6 has ~30 scene passes per frame)
   bool pending = false;
@@ -1158,6 +1163,7 @@ struct CbDepth {
   VkExtent2D pExt{};
   VkImageLayout pLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   uint32_t pMip = 0, pLayer = 0, pStage = 0;
+  bool deferred = false;  // the pending copy, left to the submission (copy_deferred)
   uint32_t stage = 0;  // scene stage of the current pass
   // the current pass draws into the game's back buffer (HUD separation)
   bool bbPass = false, bbKhr = false, bbCanSplit = false, bbSecondary = false;
@@ -1336,7 +1342,7 @@ void BeginRenderingCommon(TlsCb& t, const VkRenderingInfo* ri) {
 }
 
 // right after a scene pass: copy its depth into the layer's buffer, inside the game's command buffer
-void RecordDepthCopy(DeviceData* dd, VkCommandBuffer cb, const CbDepth& st, uint32_t stage) {
+void RecordDepthCopy(DeviceData* dd, VkCommandBuffer cb, const CbDepth& st, uint32_t stage, bool count = true) {
   VkBuffer dst;
   VkDeviceSize stride;
   {
@@ -1372,7 +1378,7 @@ void RecordDepthCopy(DeviceData* dd, VkCommandBuffer cb, const CbDepth& st, uint
   dd->d.CmdCopyImageToBuffer(cb, st.img, copyLayout, dst, 1, &r);
   uint32_t meta[3] = {st.ext.width, st.ext.height, DepthCode(st.fmt)};
   dd->d.CmdUpdateBuffer(cb, dd->metaBuf, 16 * stage, sizeof(meta), meta);
-  dd->copiedStages |= 1u << stage;
+  if (count) dd->copiedStages |= 1u << stage;
   ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
   ib.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -1382,9 +1388,125 @@ void RecordDepthCopy(DeviceData* dd, VkCommandBuffer cb, const CbDepth& st, uint
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   dd->d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                            nullptr, 1, &ib);
+  if (!count) return;
   ++dd->depthCopies;
   dd->lastDepthFrame = dd->frame;
   dd->lastCopyGroup = stage;
+}
+// The scene depth pending at the end of a command buffer is not copied there: D3D11 games on DXVK
+// cut a frame into many submissions (EDF 5: 20-35 with many enemies), each one ended with a copy of
+// the whole depth image and a wait for the GPU, and only the last one counted. The copy is decided at
+// the next submission instead: dropped if that command buffer goes on with the same stage (it has
+// its own copy pending), otherwise put right before it (a recorded command buffer, kept per image),
+// or recorded at the present if nothing came in between.
+struct DefCopyKey {
+  VkImage img; VkImageLayout layout; VkFormat fmt; uint32_t w, h, mip, layer, stage; VkBuffer buf;
+  bool operator<(const DefCopyKey& o) const {
+    return std::tie(img, layout, fmt, w, h, mip, layer, stage, buf) <
+           std::tie(o.img, o.layout, o.fmt, o.w, o.h, o.mip, o.layer, o.stage, o.buf);
+  }
+};
+std::mutex g_defLock;
+struct DefState {
+  bool valid = false;
+  CbDepth c;
+  uint32_t stage = 0;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  std::map<DefCopyKey, VkCommandBuffer> cbs;
+  uint32_t dropped = 0, inserted = 0, atPresent = 0;
+};
+std::unordered_map<DeviceData*, DefState> g_def;
+void DefCount(DeviceData* dd, uint32_t stage) {
+  ++dd->depthCopies;
+  dd->lastDepthFrame = dd->frame;
+  dd->lastCopyGroup = stage & 3;
+  dd->copiedStages |= 1u << (stage & 3);
+}
+VkCommandBuffer DefCopyCb(DeviceData* dd, DefState& ds) {
+  VkBuffer buf;
+  {
+    std::lock_guard<std::mutex> l(dd->depthLock);
+    buf = dd->depthBuf;
+  }
+  if (!buf) return VK_NULL_HANDLE;
+  const CbDepth& c = ds.c;
+  DefCopyKey k{c.img, c.layout, c.fmt, c.ext.width, c.ext.height, c.mip, c.layer, ds.stage & 3, buf};
+  auto it = ds.cbs.find(k);
+  if (it != ds.cbs.end()) return it->second;
+  if (ds.cbs.size() > 256) return VK_NULL_HANDLE;
+  if (!ds.pool) {
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.queueFamilyIndex = dd->gfxFamily;
+    if (dd->d.CreateCommandPool(dd->device, &pi, nullptr, &ds.pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+  }
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  ai.commandPool = ds.pool;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  if (dd->d.AllocateCommandBuffers(dd->device, &ai, &cb) != VK_SUCCESS) return VK_NULL_HANDLE;
+  if (dd->setLoaderData) dd->setLoaderData(dd->device, cb);
+  else *(void**)cb = *(void**)dd->device;
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+  dd->d.BeginCommandBuffer(cb, &bi);
+  RecordDepthCopy(dd, cb, c, ds.stage & 3, false);
+  dd->d.EndCommandBuffer(cb);
+  ds.cbs[k] = cb;
+  return cb;
+}
+// for each game command buffer of a submission, in order: the copy to put before it (or none)
+VkCommandBuffer DefStep(DeviceData* dd, VkCommandBuffer game) {
+  CbDepth* st = nullptr;
+  {
+    std::lock_guard<std::mutex> l(g_cbLock);
+    auto it = g_cbDepth.find(game);
+    if (it != g_cbDepth.end()) st = &it->second;
+  }
+  std::lock_guard<std::mutex> l(g_defLock);
+  DefState& ds = g_def[dd];
+  VkCommandBuffer ins = VK_NULL_HANDLE;
+  const bool stDef = st && st->deferred;
+  if (ds.valid) {
+    ds.valid = false;
+    if (stDef && st->pImg == ds.c.img && (st->pStage & 3) == (ds.stage & 3) && st->pMip == ds.c.mip &&
+        st->pLayer == ds.c.layer) {
+      ++ds.dropped;  // (this one goes on with the same stage and has its own copy pending)
+    } else if ((ins = DefCopyCb(dd, ds))) {
+      ++ds.inserted;
+      DefCount(dd, ds.stage);
+    }
+  }
+  if (stDef) {
+    st->deferred = false;
+    ds.c = CbDepth();
+    ds.c.img = st->pImg;
+    ds.c.fmt = st->pFmt;
+    ds.c.ext = st->pExt;
+    ds.c.layout = st->pLayout;
+    ds.c.mip = st->pMip;
+    ds.c.layer = st->pLayer;
+    ds.stage = st->pStage;
+    ds.valid = true;
+  }
+  return ins;
+}
+bool DefAny(DeviceData* dd) {
+  std::lock_guard<std::mutex> l(g_defLock);
+  auto it = g_def.find(dd);
+  return it != g_def.end() && it->second.valid;
+}
+// the present: the copy still waiting (nothing was submitted after its command buffer)
+bool DefTake(DeviceData* dd, CbDepth& c, uint32_t& stage) {
+  std::lock_guard<std::mutex> l(g_defLock);
+  auto it = g_def.find(dd);
+  if (it == g_def.end() || !it->second.valid) return false;
+  it->second.valid = false;
+  c = it->second.c;
+  stage = it->second.stage & 3;
+  ++it->second.atPresent;
+  DefCount(dd, stage);
+  return true;
 }
 
 // copies the pending scene depth of this command buffer (in its current layout)
@@ -1433,12 +1555,14 @@ void SetCalibFlag(DeviceData* dd, VkCommandBuffer cb, float v) {
 // stereo shift (the patched vertex shaders read it), so the HUD has no disparity in the real eyes
 // either: the rebuilt eye shows it where the real one does. (outside render passes)
 constexpr int kFlagNoShift = -2;
+void ShadowFlagOff(DeviceData* dd, VkCommandBuffer cb, CbDepth& st);
 void SetHudFlag(DeviceData* dd, VkCommandBuffer cb, CbDepth& st, bool on) {
   if (!dd->paramBuf || !dd->canCalib) return;
   // (replay with replay_fallback = hybrid and hud_separation: the HUD on the screen plane as well, as hybrid
   // puts it; otherwise each switch between them moved the HUD and it looked double)
   if (!dd->depthMode && !(dd->replayHybrid && Cfg().hudSeparation)) return;
   const int want = on ? kFlagNoShift : 0;
+  st.shadowFlag = false;  // (the HUD's NoShift from here on, or the flag back to 0)
   if (st.flag == want || (!on && st.flag != kFlagNoShift)) return;
   SetCalibFlag(dd, cb, float(want));
   st.flag = want;
@@ -1763,7 +1887,13 @@ void NoteColorPass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri, bool
   // enough of the frame is already in the back buffer (earlier passes, or the scene came in by a copy:
   // CopyResource, a blit) and this pass adds to it: copy now
   if (SnapDue(dd) && ca.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) RecordSnapshot(dd, cb, img, ca.imageLayout);
-  if (dd->snapDone.load()) SetHudFlag(dd, cb, st, true);  // this pass draws HUD only
+  // hud_flat = 1: everything drawn into the back buffer is on the screen plane, from its first draw.
+  // Games that record a frame's command lists on several threads (D3D12 on VKD3D-Proton: Forza
+  // Horizon 4) record its back buffer passes in any order, also mixed with the next frame's: whether a
+  // pass came "after the copy of the scene" changed from frame to frame, and HUD drawn with a 3D
+  // projection (the minimap) jumped between its shifted and unshifted place a few times a second. The
+  // scene itself reaches the back buffer as a flat full-screen picture, which the shift does not move.
+  if (dd->snapDone.load() || Cfg().hudFlat) SetHudFlag(dd, cb, st, true);  // this pass draws HUD only
 }
 
 // before a draw: the back buffer pass already has its first draw (the finished scene): copy it now,
@@ -1987,7 +2117,7 @@ std::string PipeDesc(DeviceData* dd, VkPipeline p) {
 }
 void TraceEnd(TlsCb& t) {
   if (t.dd->traceFrames.load() <= 0) return;
-  Log(1, "    end: %u draws", t.st->draws);
+  Log(1, "    end: %u draws, shift flag %d", t.st->draws, t.st->flag);
   for (auto& d : t.st->traceDraws) Log(1, "      %ux %s", d.second, PipeDesc(t.dd, d.first).c_str());
   t.st->traceDraws.clear();
 }
@@ -2027,6 +2157,65 @@ bool ShadowMapPass(DeviceData* dd, const VkRenderingInfo* ri) {
   const float h = float(std::max(1u, im->second.ext.height >> v->second.mip));
   const float want = dd->depthAspect.load();
   return want > 0 && std::fabs(w / h / want - 1.0f) > 0.30f;
+}
+
+// unshift_offscreen: is a target of w x h the game's image or a power-of-two fraction of it (the
+// scene at lower resolution: bloom, particles, half-resolution passes, padded to 16 pixels)? Anything
+// else is another camera's texture (a map, a mirror, a menu's 3D view). (caller holds depthLock)
+bool GameFractionLocked(DeviceData* dd, uint32_t w, uint32_t h) {
+  const uint32_t gw = dd->gameExt.width, gh = dd->gameExt.height;
+  if (!gw || !gh) return true;
+  for (uint32_t n = 0; n < 7; ++n) {
+    const int fw = int(gw >> n), fh = int(gh >> n);
+    if (fw < 16 || fh < 16) break;
+    if (std::abs(int(w) - fw) <= 16 && std::abs(int(h) - fh) <= 16) return true;
+  }
+  return false;
+}
+std::set<uint64_t> g_offLogged;
+void LogOffscreenLocked(uint32_t w, uint32_t h, bool depth, bool off) {
+  const uint64_t key = (uint64_t(w) << 33) | (uint64_t(h) << 1) | (depth ? 1u : 0u);
+  if (!g_offLogged.insert(key).second || g_offLogged.size() > 64) return;
+  Log(1, "unshift_offscreen: pass into a %ux%u %s target: %s", w, h, depth ? "colour + depth" : "colour",
+      off ? "another camera's texture, no stereo shift" : "the scene (or part of it), shifted");
+}
+// unshift_offscreen: a pass with colour and depth into a target that is not the scene's
+bool OffscreenPass(DeviceData* dd, const VkRenderingInfo* ri) {
+  bool color = false;
+  for (uint32_t i = 0; i < ri->colorAttachmentCount; ++i)
+    color |= ri->pColorAttachments && ri->pColorAttachments[i].imageView;
+  if (!color) return false;
+  std::lock_guard<std::mutex> l(dd->depthLock);
+  auto v = dd->depthViews.find(ri->pDepthAttachment->imageView);
+  if (v == dd->depthViews.end()) return false;
+  auto im = dd->depthImgs.find(v->second.img);
+  if (im == dd->depthImgs.end()) return false;
+  const uint32_t w = std::max(1u, im->second.ext.width >> v->second.mip);
+  const uint32_t h = std::max(1u, im->second.ext.height >> v->second.mip);
+  // (with depth: only the shape counts. Dynamic resolution draws the scene at any size of the game's
+  // shape: Forza Horizon 4 at 1920x1080 in a 2560x1440 window)
+  const float want = dd->depthAspect.load();
+  const bool off = want > 0 && std::fabs(float(w) / float(h) / want - 1.0f) > 0.30f;
+  LogOffscreenLocked(w, h, true, off);
+  return off;
+}
+
+// unshift_offscreen, a pass without depth: into a colour image of another shape than the game's
+// (Forza Horizon 4: its HUD map, 400x400). Same-shape smaller targets (bloom, particles at quarter
+// resolution) are the scene's camera and keep the shift.
+bool OffscreenColorPass(DeviceData* dd, const VkRenderingInfo* ri) {
+  if (!ri->colorAttachmentCount || !ri->pColorAttachments || !ri->pColorAttachments[0].imageView) return false;
+  std::lock_guard<std::mutex> l(dd->depthLock);
+  auto v = dd->colorViews.find(ri->pColorAttachments[0].imageView);
+  if (v == dd->colorViews.end() || dd->presentedImgs.count(v->second) || IsBackbufferLocked(dd, v->second))
+    return false;
+  auto c = dd->colorImgs.find(v->second);
+  if (c == dd->colorImgs.end() || !c->second.ext.height) return false;
+  const float want = dd->depthAspect.load();
+  const uint32_t cw = c->second.ext.width, ch = c->second.ext.height;
+  const bool off = want > 0 && std::fabs(float(cw) / float(ch) / want - 1.0f) > 0.30f;
+  LogOffscreenLocked(cw, ch, false, off);
+  return off;
 }
 
 void CalibBeforePass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri) {
@@ -2083,6 +2272,10 @@ void CalibBeforePass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri) {
       dd->curStage = g;
     }
     want = int(1 + g);
+    // In hybrid the projection samples are taken one frame in four: in the others the scene's passes
+    // keep the flag at 0 (shifted, no samples), so it changes only around the shadow maps. EDF 5 with
+    // many enemies: 200-250 changes a frame, each one a wait in the GPU, at ~35 fps.
+    if (dd->depthMode && (dd->frame & 3) != 0) want = 0;
   } else if (ri->pDepthAttachment && ri->pDepthAttachment->imageView) {
     want = 0;
     // unshift_shadows: a depth-only pass into an image that does not have the game's shape (a square
@@ -2093,9 +2286,21 @@ void CalibBeforePass(TlsCb& t, VkCommandBuffer cb, const VkRenderingInfo* ri) {
       want = kFlagNoShift;
       st.shadowPass = true;
     }
+    // unshift_offscreen: another camera drawn into a texture that the game then shows flat (Forza
+    // Horizon 4: the map of the HUD and of the menu). With the shift the texture differed per eye
+    // and, shown flat, its picture moved left and right between the eyes.
+    if (Cfg().unshiftOffscreen && want == 0 && OffscreenPass(dd, ri)) {
+      want = kFlagNoShift;
+      st.shadowPass = true;
+    }
+  } else if (Cfg().unshiftOffscreen && OffscreenColorPass(dd, ri)) {
+    want = kFlagNoShift;
+    st.shadowPass = true;
   } else {
+    ShadowFlagOff(dd, cb, st);  // (a pass without depth after a shadow map)
     return;
   }
+  if (want != kFlagNoShift) st.shadowFlag = false;
   if (st.flag == want) return;
   SetCalibFlag(dd, cb, float(want));
   st.flag = want;
@@ -2106,8 +2311,16 @@ void ShadowPassEnd(TlsCb& t, VkCommandBuffer cb) {
   CbDepth& st = *t.st;
   if (!st.shadowPass || st.suspending) return;
   st.shadowPass = false;
+  // the flag stays at NoShift: shadow maps often come one after another (EDF 5: a hundred passes a
+  // frame), and setting it back after each one and again before the next was two GPU waits per
+  // map. The next pass that is not a shadow map, or the end of the command buffer, sets it back.
+  if (st.flag == kFlagNoShift) st.shadowFlag = true;
+}
+void ShadowFlagOff(DeviceData* dd, VkCommandBuffer cb, CbDepth& st) {
+  if (!st.shadowFlag) return;
+  st.shadowFlag = false;
   if (st.flag == kFlagNoShift) {
-    SetCalibFlag(t.dd, cb, 0.0f);
+    SetCalibFlag(dd, cb, 0.0f);
     st.flag = 0;
   }
 }
@@ -2138,7 +2351,15 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdPipelineBarrier2KHR(VkCommandBuffer cb, const
 }
 VKAPI_ATTR VkResult VKAPI_CALL hook_EndCommandBuffer(VkCommandBuffer cb) {
   TlsCb& t = CbState(cb);
-  if (t.dd->depthMode) FlushDepthCopy(t.dd, cb, *t.st);  // the last stage of the frame
+  if (t.dd->depthMode) {  // the last stage of the frame
+    if (Cfg().copyDeferred && t.st->pending) {
+      t.st->pending = false;
+      t.st->deferred = true;
+    } else {
+      FlushDepthCopy(t.dd, cb, *t.st);
+    }
+  }
+  ShadowFlagOff(t.dd, cb, *t.st);  // (the next command buffer starts with the flag at 0)
   return t.dd->d.EndCommandBuffer(cb);
 }
 
@@ -2819,12 +3040,14 @@ VKAPI_ATTR void VKAPI_CALL hook_CmdBeginRenderPass(VkCommandBuffer cb, const VkR
                                                    VkSubpassContents c) {
   TlsCb& t = CbState(cb);
   NoteRenderPass(t.dd);
+  ShadowFlagOff(t.dd, cb, *t.st);
   t.dd->d.CmdBeginRenderPass(cb, bi, c);
 }
 VKAPI_ATTR void VKAPI_CALL hook_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi,
                                                     const VkSubpassBeginInfo* sbi) {
   TlsCb& t = CbState(cb);
   NoteRenderPass(t.dd);
+  ShadowFlagOff(t.dd, cb, *t.st);
   t.dd->d.CmdBeginRenderPass2(cb, bi, sbi);
 }
 // depth / hybrid diagnostics: depth ranges other than [0, 1] put objects (often the player or the
@@ -3626,6 +3849,39 @@ bool WaitsOnHeldLocked(DeviceData* dd, uint32_t n, const VkSubmitInfo2* s) {
   return false;
 }
 
+// Replay records the queue that draws the game. Usually the first queue of the graphics family, but
+// D3D12 games on VKD3D-Proton (Forza Horizon 4) draw on another queue of that family and present
+// from yet another: nothing was recorded and no frame could be replayed. The queue with most of the
+// game's command buffers becomes the recorded one (checked at the presents).
+std::mutex g_mqLock;
+std::unordered_map<DeviceData*, std::unordered_map<VkQueue, uint64_t>> g_mqCbs;
+void NoteQueueCbs(DeviceData* dd, VkQueue q, uint32_t cbs) {
+  if (!cbs || !dd->replay || !Cfg().replayAnyQueue) return;
+  if (GetQueueInfo(dd, q)->family != dd->gfxFamily) return;
+  std::lock_guard<std::mutex> l(g_mqLock);
+  g_mqCbs[dd][q] += cbs;
+}
+// at a present (caller holds recLock): switch to the busiest graphics queue if it is not the recorded one
+bool MaybeSwitchGfxQueueLocked(DeviceData* dd) {
+  if (!Cfg().replayAnyQueue) return false;
+  std::lock_guard<std::mutex> l(g_mqLock);
+  auto& m = g_mqCbs[dd];
+  uint64_t total = 0, best = 0, cur = 0;
+  VkQueue bq = VK_NULL_HANDLE;
+  for (auto& [q, n] : m) {
+    total += n;
+    if (n > best) best = n, bq = q;
+    if (q == dd->gfxQueue) cur = n;
+  }
+  if (total < 600) return false;  // (a few seconds of submissions)
+  m.clear();
+  if (!bq || bq == dd->gfxQueue || best < 2 * cur + 50) return false;
+  Log(1, "replay: the game draws on another graphics queue (%p, %u%% of its command buffers): recording that one",
+      (void*)bq, unsigned(best * 100 / total));
+  dd->gfxQueue = bq;
+  return true;
+}
+
 bool RecordingQueue(DeviceData* dd, VkQueue q) {
   return dd->replay && q == dd->gfxQueue && dd->swapCount.load() > 0;
 }
@@ -3739,6 +3995,25 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
     SecTrace(dd->swapCount.load() ? "A submit  (n cbs waits signals fence):" : "B submit  (n cbs waits signals fence):",
              int(n), int(cbs), int(w), int(sg), f ? 1 : 0);
   }
+  std::vector<VkSubmitInfo> defSi;
+  std::vector<std::vector<VkCommandBuffer>> defCbv;
+  if (n && Cfg().copyDeferred && (dd->depthMode || DefAny(dd)) && q == dd->gfxQueue) {
+    bool any = false;
+    defSi.assign(s, s + n);
+    defCbv.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      for (uint32_t j = 0; j < s[i].commandBufferCount; ++j) {
+        if (VkCommandBuffer c = DefStep(dd, s[i].pCommandBuffers[j])) {
+          defCbv[i].push_back(c);
+          any = true;
+        }
+        defCbv[i].push_back(s[i].pCommandBuffers[j]);
+      }
+      defSi[i].commandBufferCount = uint32_t(defCbv[i].size());
+      defSi[i].pCommandBuffers = defCbv[i].data();
+    }
+    if (any) s = defSi.data();
+  }
   std::vector<VkSubmitInfo> secSi;
   std::vector<VkCommandBuffer> secCbv;
   if (n && g_secSeq.load()) {
@@ -3764,6 +4039,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_QueueSubmit(VkQueue q, uint32_t n, const VkS
   }
   if (dd->replay) {
     NoteSubmitTime(dd);
+    uint32_t ncb = 0;
+    for (uint32_t i = 0; i < n; ++i) ncb += s[i].commandBufferCount;
+    NoteQueueCbs(dd, q, ncb);
     if (dd->qcOk)
       for (uint32_t i = 0; i < n; ++i)
         for (uint32_t j = 0; j < s[i].commandBufferCount; ++j) QcNoteSubmitted(dd, s[i].pCommandBuffers[j]);
@@ -3916,6 +4194,28 @@ VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo
     SecTrace(dd->swapCount.load() ? "A submit2 (n cbs waits signals fence):" : "B submit2 (n cbs waits signals fence):",
              int(n), int(cbs), int(w), int(sg), f ? 1 : 0);
   }
+  std::vector<VkSubmitInfo2> defSi;
+  std::vector<std::vector<VkCommandBufferSubmitInfo>> defCbv;
+  if (n && Cfg().copyDeferred && (dd->depthMode || DefAny(dd)) && q == dd->gfxQueue) {
+    bool any = false;
+    defSi.assign(s, s + n);
+    defCbv.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      for (uint32_t j = 0; j < s[i].commandBufferInfoCount; ++j) {
+        if (VkCommandBuffer c = DefStep(dd, s[i].pCommandBufferInfos[j].commandBuffer)) {
+          VkCommandBufferSubmitInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+          ci.commandBuffer = c;
+          ci.deviceMask = s[i].pCommandBufferInfos[j].deviceMask;
+          defCbv[i].push_back(ci);
+          any = true;
+        }
+        defCbv[i].push_back(s[i].pCommandBufferInfos[j]);
+      }
+      defSi[i].commandBufferInfoCount = uint32_t(defCbv[i].size());
+      defSi[i].pCommandBufferInfos = defCbv[i].data();
+    }
+    if (any) s = defSi.data();
+  }
   std::vector<VkSubmitInfo2> secSi;
   std::vector<VkCommandBufferSubmitInfo> secCbv;
   if (n && g_secSeq.load()) {
@@ -3939,6 +4239,9 @@ VkResult Submit2Common(DeviceData* dd, VkQueue q, uint32_t n, const VkSubmitInfo
   }
   if (dd->replay) {
     NoteSubmitTime(dd);
+    uint32_t ncb = 0;
+    for (uint32_t i = 0; i < n; ++i) ncb += s[i].commandBufferInfoCount;
+    NoteQueueCbs(dd, q, ncb);
     if (dd->qcOk)
       for (uint32_t i = 0; i < n; ++i)
         for (uint32_t j = 0; j < s[i].commandBufferInfoCount; ++j) QcNoteSubmitted(dd, s[i].pCommandBufferInfos[j].commandBuffer);
@@ -4288,6 +4591,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_BeginCommandBuffer(VkCommandBuffer cb, const
   if (dd->qcOk && Cfg().mode == 1) CbState(cb).st->qEnds.clear();
   if (dd->depthArmed) {  // a new recording: what params.flags holds when it runs is not known
     CbState(cb).st->flag = -1;
+    CbState(cb).st->shadowFlag = false;
+    CbState(cb).st->shadowPass = false;
     CbState(cb).st->pending = false;
     if (bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) CbState(cb).st->draws = 0;  // (secondary)
     if (!dd->replayHybrid) return dd->d.BeginCommandBuffer(cb, bi);  // (replay: below)
@@ -5801,10 +6106,21 @@ void LogStats(DeviceData* dd, Swapchain* sc, bool replayStats) {
       g_replayQueryResets = 0;
       {
         std::lock_guard<std::mutex> tl(g_tsLock);
+        uint32_t dIns = 0, dDrop = 0, dPres = 0;
+        {
+          std::lock_guard<std::mutex> dl(g_defLock);
+          auto it = g_def.find(dd);
+          if (it != g_def.end()) {
+            dIns = it->second.inserted, dDrop = it->second.dropped, dPres = it->second.atPresent;
+            it->second.inserted = it->second.dropped = it->second.atPresent = 0;
+          }
+        }
         Log(1, "  layer's own work per frame: parameter updates %.1f (pass flags %.1f), HUD snapshots %.1f; GPU time "
-            "of the second eye's replay (with the layer's copies) %.2f ms average, %.2f ms max (%u frames)",
+            "of the second eye's replay (with the layer's copies) %.2f ms average, %.2f ms max (%u frames); depth "
+            "copies left to the submission: %.1f made between submissions, %.1f at the present, %.1f not needed; right eyes with the left eye's HUD (hud_sync) %u",
             g_pfParams.exchange(0) / fr, g_pfCalib.exchange(0) / fr, g_pfSnap.exchange(0) / fr,
-            g_ts.n ? g_ts.sumMs / g_ts.n : 0.0, g_ts.maxMs, g_ts.n);
+            g_ts.n ? g_ts.sumMs / g_ts.n : 0.0, g_ts.maxMs, g_ts.n, dIns / fr, dPres / fr, dDrop / fr,
+            dd->hudSyncs.exchange(0));
         g_ts.sumMs = g_ts.maxMs = 0;
         g_ts.n = 0;
       }
@@ -6799,9 +7115,12 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
   if (Cfg().zoom != sc->lastZoom) ComputeRects(sc);
   const bool synth = EnsureSynth(dd, sc);
   Capture cap;
-  if (dd->traceFrames.load() > 0 && --dd->traceFrames == 0) Log(1, "---- end of the pass trace");
+  if (dd->traceFrames.load() > 0) {
+    if (--dd->traceFrames == 0) Log(1, "---- end of the pass trace");
+    else Log(1, "---- frame %llu", (unsigned long long)dd->frame);
+  }
   if (BeginCapture(dd, sc, cap, frame)) {
-    dd->traceFrames = 2;
+    dd->traceFrames = std::max(2, Cfg().traceFrames);
     Log(1, "---- pass trace of the next frame (Ctrl+Shift+F11):");
   }
   if (dd->traceFrames.load() > 0 && dd->paramMap) {
@@ -6809,6 +7128,9 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
     Log(1, "  HUD separation, last frame: %u samples, equal to copy 0/1/2: %u %u %u, copy equal to an earlier "
            "frame: %u %u %u", st[11], st[8], st[9], st[10], st[12], st[13], st[14]);
   }
+  CbDepth defC;
+  uint32_t defStage = 0;
+  const bool defNow = DefTake(dd, defC, defStage);  // (before DepthFrameStart: it reads the copied stages)
   const uint32_t copied = DepthFrameStart(dd, frame);
 
   dd->stage = "present(depth): waiting for previous copy";
@@ -6821,6 +7143,7 @@ VkResult PresentDepth(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   dd->d.BeginCommandBuffer(cb, &bi);
   const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  if (defNow) RecordDepthCopy(dd, cb, defC, defStage, false);
   Barrier(dd, cb, vi.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL,
           VK_ACCESS_MEMORY_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
   RecordSynth(dd, sc, cb, vi.image, slot, frame, copied, synth, dd->hybrid, int(frame & 1));
@@ -6883,6 +7206,67 @@ float ReplayEyeK(DeviceData* dd, uint64_t eye) {
   return EyeK(eye);
 }
 
+// hud_sync: a game at 120 fps in replay, each frame for one eye (left, then right): the right eye's
+// image gets the HUD of the left eye's frame, so the HUD shows the same picture in both eyes. Things
+// that move in the HUD (Forza Horizon 4's minimap scrolling with the car) differed between the two
+// frames and swayed left and right. The image is in TRANSFER_SRC layout (cb A).
+void HudSync(DeviceData* dd, Swapchain* sc, VkCommandBuffer cb, VkImage img, bool leftHalf) {
+  if (!dd->synthPipe[4] || !dd->synthLayout || !EnsureSynth(dd, sc)) return;
+  const uint32_t W = sc->vext.width, H = sc->vext.height;
+  const VkDeviceSize px = VkDeviceSize(W) * H * 4;
+  const VkPipelineStageFlags XFER = VK_PIPELINE_STAGE_TRANSFER_BIT, CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  VkBufferImageCopy r{};
+  r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  r.imageExtent = {W, H, 1};
+  BufBarrier(dd, cb, XFER | CS, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT, XFER,
+             VK_ACCESS_TRANSFER_WRITE_BIT);
+  if (leftHalf) {  // keep the left eye's image for the next frame
+    r.bufferOffset = px * 5;
+    dd->d.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->work, 1, &r);
+    sc->hudPrevFrame = dd->frame + 1;
+    return;
+  }
+  if (sc->hudPrevFrame != dd->frame) return;  // (the left eye was not the last frame)
+  sc->hudPrevFrame = 0;
+  SynthPC pc{};
+  {
+    std::lock_guard<std::mutex> l(dd->depthLock);
+    for (uint32_t k = 0; k < kSnapSlots; ++k) {
+      const uint64_t f = dd->slotFrame[k].load();
+      if (f && f + 6 >= dd->frame + 1) pc.snapMask |= 1u << k;
+    }
+    const bool use = Cfg().hudSeparation && dd->bbUsable && pc.snapMask && dd->snapSlotBytes == px;
+    if (!use) return;
+    pc.snap = dd->snapAddr;
+    pc.snapStride = uint32_t(dd->snapSlotBytes / 4);
+    pc.snapFlags = 1u | (dd->bbSwapRB ? 2u : 0u) | (dd->bb10 ? 4u : 0u);
+  }
+  r.bufferOffset = 0;
+  dd->d.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->work, 1, &r);
+  dd->d.CmdFillBuffer(cb, dd->paramBuf, kStatsOffset + 80, 48, 0);  // ([20..31] counters)
+  pc.color = sc->workAddr;
+  pc.prev = sc->workAddr + px * 5;
+  pc.outc = sc->workAddr + px * 3;
+  pc.stats = dd->paramAddr + kStatsOffset;
+  pc.W = W;
+  pc.H = H;
+  BufBarrier(dd, cb, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+  dd->d.CmdPushConstants(cb, dd->synthLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+  dd->d.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->synthPipe[3]);
+  dd->d.CmdDispatch(cb, (W / 16 + 15) / 16, (H / 16 + 15) / 16, 1);
+  BufBarrier(dd, cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+  dd->d.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->synthPipe[4]);
+  dd->d.CmdDispatch(cb, (W + 15) / 16, (H + 15) / 16, 1);
+  BufBarrier(dd, cb, CS, VK_ACCESS_SHADER_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
+  Barrier(dd, cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, XFER,
+          VK_ACCESS_TRANSFER_READ_BIT, XFER, VK_ACCESS_TRANSFER_WRITE_BIT);
+  r.bufferOffset = px * 3;
+  dd->d.CmdCopyBufferToImage(cb, sc->work, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+  Barrier(dd, cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, XFER,
+          VK_ACCESS_TRANSFER_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
+  ++dd->hudSyncs;
+}
+
 VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t idx, const VkSemaphore* waits,
                        uint32_t waitCount) {
   QueueInfo* qi = GetQueueInfo(dd, queue);
@@ -6890,7 +7274,15 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   cbs.swap(dd->recCbs);
   std::vector<DeviceData::RecGroup> groups;
   groups.swap(dd->recGroups);
-  bool doReplay = !dd->recMono && !cbs.empty() && Cfg().stereo && queue == dd->gfxQueue;
+  // (the recorded command buffers can come from another queue of the graphics family than the one
+  // that presents: they are replayed on the present's queue, after its waits)
+  bool doReplay = !dd->recMono && !cbs.empty() && Cfg().stereo &&
+                  (Cfg().replayAnyQueue ? qi->family == dd->gfxFamily : queue == dd->gfxQueue);
+  if (MaybeSwitchGfxQueueLocked(dd)) {  // (this frame's recording was of the other queue: not replayed)
+    cbs.clear();
+    groups.clear();
+    doReplay = false;
+  }
   dd->recMono = false;
   const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
   std::vector<VkPipelineStageFlags> allStages(waitCount + 1, ALL);
@@ -6908,6 +7300,8 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   // replay_2d_frames = alternate: a frame that could not be replayed gives the left eye only, and
   // the next frame (drawn with the right eye's camera) completes that pair, as alternate would;
   // the frame after that is replayed again
+  static const bool testHalves = getenv("NV3D_TEST_HALVES") != nullptr;  // (tests: every frame for one eye)
+  if (testHalves) doReplay = false;
   const bool rightHalf = sc->halfSlot >= 0;
   const bool leftHalf = !rightHalf && !doReplay && Cfg().replayMono == 3 && Cfg().stereo;
   if (rightHalf && !doReplay) ++dd->halfAborts;  // (it could not have been replayed either: not shown 2D)
@@ -6923,9 +7317,12 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   dd->stage = "present(replay): recording";
   if (Cfg().zoom != sc->lastZoom) ComputeRects(sc);
   Capture cap;
-  if (dd->traceFrames.load() > 0 && --dd->traceFrames == 0) Log(1, "---- end of the pass trace");
+  if (dd->traceFrames.load() > 0) {
+    if (--dd->traceFrames == 0) Log(1, "---- end of the pass trace");
+    else Log(1, "---- frame %llu", (unsigned long long)dd->frame);
+  }
   if (BeginCapture(dd, sc, cap, dd->frame) && ReplayHybridCfg()) {
-    dd->traceFrames = 2;
+    dd->traceFrames = std::max(2, Cfg().traceFrames);
     Log(1, "---- pass trace of the next frame (Ctrl+Shift+F11):");
   }
   HostBuf det;
@@ -6951,6 +7348,7 @@ VkResult PresentReplay(DeviceData* dd, VkQueue queue, Swapchain* sc, uint32_t id
   const int prev = sc->replayLast;
   const bool skipPair = !doReplay && !rightHalf && !leftHalf && Cfg().replayMono == 2 && Cfg().stereo && prev >= 0 &&
                         sc->monoRun < 20;
+  if (Cfg().hudSync && (leftHalf || rightHalf)) HudSync(dd, sc, a, vi.image, leftHalf);
   if (!skipPair) WriteEye(dd, sc, a, vi.image, slot, rightHalf ? 1 : 0);
   if (rightHalf) {
     sc->halfSlot = -1;

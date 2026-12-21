@@ -47,6 +47,11 @@ struct Config {
   int hudSplit = 0;
   bool flatMenus = false;
   bool depthNearest = false;
+  bool hudFlat = false;  // hud_flat = 1: every draw into the back buffer on the screen plane (from its first)
+  int traceFrames = 2;  // trace_frames: frames traced by Ctrl+Shift+F11
+  bool hudSync = false;  // hud_sync = 1: at 120 fps (each frame for one eye) the right eye gets the left eye's HUD
+  bool replayAnyQueue = false;  // replay_queue = busiest: record the graphics queue the game draws most on (VKD3D-Proton), experimental
+  bool unshiftOffscreen = false;  // unshift_offscreen = 1: passes into another depth image than the scene's (maps, mirrors drawn into a texture) without stereo shift
   bool unshiftShadows = false;  // unshift_shadows = 1: shadow-map passes (depth only, not the game's shape) without stereo shift
   bool hud3d = false;   // hud_3d = 1: with hud_separation, perspective draws over the finished scene keep their depth
   bool skyFar = false;  // sky_far = 1: full-screen layers on the far plane (a flat sky) infinitely far
@@ -79,6 +84,7 @@ struct Config {
   // experimental: EDF 6 then culled its mountains or stuttered more)
   bool replayPendingVisible = false;
   bool replayUploadsFallback = false;  // replay_uploads = fallback
+  bool copyDeferred = true;  // depth_copy = deferred (default) / each
   bool traceReadback = false;  // log the image -> buffer copies the game makes (what it reads back)
   bool dumpShaders = false;    // save every shader (SPIR-V) the game creates to ~/.cache/3dvision/shaders/<game>
   int fixShadows = 2;          // screen-space position rebuilds corrected (Unreal shadows): 0 off, 1 on, 2 auto
@@ -88,7 +94,9 @@ struct Config {
 Config& Cfg();
 // replay mode that switches to hybrid mode for a while when many frames cannot be replayed
 // (replay_fallback = hybrid): the depth machinery is ready, but only runs while in hybrid
-inline bool ReplayHybridCfg() { return Cfg().mode == 1 && Cfg().replayFallback == 1; }
+// (replay_fallback = hud: what hybrid needs is kept, HUD separation included, but the game never
+// switches to hybrid: games at 120 fps, each frame for one eye, whose short dips sent 2 frames to hybrid)
+inline bool ReplayHybridCfg() { return Cfg().mode == 1 && (Cfg().replayFallback == 1 || Cfg().replayFallback == 2); }
 float HudFactor();            // 1 - convergence / hud_depth (0 when hud_depth = 0)
 void LoadConfig();            // env + config files; call once at startup
 const char* ModeName(int mode);

@@ -114,19 +114,25 @@ static void ApplyKey(const char* key, const char* val) {
   else if (!strcmp(key, "sky_far")) g_cfg.skyFar = atoi(val) != 0;
   else if (!strcmp(key, "hud_3d")) g_cfg.hud3d = atoi(val) != 0;
   else if (!strcmp(key, "unshift_shadows") && ParseBool(val, b)) g_cfg.unshiftShadows = b;
+  else if (!strcmp(key, "unshift_offscreen") && ParseBool(val, b)) g_cfg.unshiftOffscreen = b;
+  else if (!strcmp(key, "hud_sync") && ParseBool(val, b)) g_cfg.hudSync = b;
+  else if (!strcmp(key, "hud_flat") && ParseBool(val, b)) g_cfg.hudFlat = b;
+  else if (!strcmp(key, "trace_frames")) g_cfg.traceFrames = std::max(2, std::min(600, atoi(val)));
+  else if (!strcmp(key, "replay_queue")) g_cfg.replayAnyQueue = !strcasecmp(val, "busiest");
   else if (!strcmp(key, "stream") && ParseBool(val, b)) g_cfg.stream = b;
   else if (!strcmp(key, "trace_readback") && ParseBool(val, b)) g_cfg.traceReadback = b;
   else if (!strcmp(key, "replay_skip_shadows") && ParseBool(val, b)) g_cfg.replaySkipShadows = b;
   else if (!strcmp(key, "replay_query_cache") && ParseBool(val, b)) g_cfg.replayQueryCache = b;
   else if (!strcmp(key, "replay_query_wait_ms")) g_cfg.replayQueryWaitUs = int(std::max(0.0, atof(val)) * 1000);
   else if (!strcmp(key, "replay_query_throttle_ms")) g_cfg.replayQueryThrottleUs = int(std::max(0.0, atof(val)) * 1000);
+  else if (!strcmp(key, "depth_copy")) g_cfg.copyDeferred = strcasecmp(val, "each") != 0;
   else if (!strcmp(key, "replay_uploads")) g_cfg.replayUploadsFallback = !strcasecmp(val, "fallback");
   else if (!strcmp(key, "replay_pending_queries"))
     g_cfg.replayPendingVisible = !strcasecmp(val, "visible");
   else if (!strcmp(key, "replay_2d_frames"))
     g_cfg.replayMono = !strcasecmp(val, "2d") ? 0 : !strcasecmp(val, "hold_eye") ? 1 : !strcasecmp(val, "skip") ? 2 : 3;
   else if (!strcmp(key, "replay_fallback"))
-    g_cfg.replayFallback = (!strcasecmp(val, "off") || !strcasecmp(val, "0") || !strcasecmp(val, "no") ||
+    g_cfg.replayFallback = !strcasecmp(val, "hud") ? 2 : (!strcasecmp(val, "off") || !strcasecmp(val, "0") || !strcasecmp(val, "no") ||
                             !strcasecmp(val, "alternate")) ? 0 : 1;
   else if (!strcmp(key, "replay_fallback_frames"))
     g_cfg.replayFallbackFails = std::clamp(atoi(val), 1, 60);
@@ -217,7 +223,7 @@ static void LoadEnv() {
                                 "hide_extensions", "patch_shaders", "log_level", "hotkeys", "emitter",
                                 "emitter_delay_us", "emitter_invert", "emitter_button", "refresh",
                                 "present_images", "test_pattern", "input", "skip_repeats", "shift_shadows", "hide_mesh_shaders", "record_width",
-                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "sky_far", "hud_3d", "unshift_shadows", "stream", "stream_sbs", "occlusion_queries", "secondary_frames", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_fallback", "replay_fallback_frames", "replay_fallback_clean", "replay_fallback_seconds", "replay_query_cache", "replay_pending_queries", "replay_uploads", "replay_query_wait_ms", "replay_query_throttle_ms"};
+                                "record_height", "record_fps", "record", "replay_warmup", "dump_shaders", "fix_shadows", "hud_separation", "hud_split", "flat_menus", "depth_layers", "sky_far", "hud_3d", "unshift_shadows", "unshift_offscreen", "replay_queue", "hud_sync", "trace_frames", "hud_flat", "stream", "stream_sbs", "occlusion_queries", "secondary_frames", "trace_readback", "replay_skip_shadows", "replay_2d_frames", "replay_fallback", "replay_fallback_frames", "replay_fallback_clean", "replay_fallback_seconds", "replay_query_cache", "replay_pending_queries", "replay_uploads", "depth_copy", "replay_query_wait_ms", "replay_query_throttle_ms"};
   for (const char* k : kKeys) {
     std::string env = "NV3D_";
     for (const char* c = k; *c; ++c) env += char(toupper(*c));
@@ -312,13 +318,18 @@ void SaveConfig() {
   if (g_cfg.skyFar) fprintf(f, "sky_far = 1\n");
   if (g_cfg.hud3d) fprintf(f, "hud_3d = 1\n");
   if (g_cfg.unshiftShadows) fprintf(f, "unshift_shadows = 1\n");
+  if (g_cfg.unshiftOffscreen) fprintf(f, "unshift_offscreen = 1\n");
+  if (g_cfg.replayAnyQueue) fprintf(f, "replay_queue = busiest\n");
+  if (g_cfg.hudSync) fprintf(f, "hud_sync = 1\n");
+  if (g_cfg.hudFlat) fprintf(f, "hud_flat = 1\n");
   if (g_cfg.occlusionVisible) fprintf(f, "occlusion_queries = visible\n");
   if (g_cfg.secFrames) fprintf(f, "secondary_frames = submit\n");
   if (g_cfg.replayUploadsFallback) fprintf(f, "replay_uploads = fallback\n");
+  if (!g_cfg.copyDeferred) fprintf(f, "depth_copy = each\n");
   if (g_cfg.replaySkipShadows) fprintf(f, "replay_skip_shadows = 1\n");
   if (g_cfg.replayMono != 3)
     fprintf(f, "replay_2d_frames = %s\n", g_cfg.replayMono == 2 ? "skip" : g_cfg.replayMono ? "hold_eye" : "2d");
-  if (g_cfg.replayFallback != 1) fprintf(f, "replay_fallback = off\n");
+  if (g_cfg.replayFallback != 1) fprintf(f, "replay_fallback = %s\n", g_cfg.replayFallback == 2 ? "hud" : "off");
   if (g_cfg.replayFallbackClean != 60) fprintf(f, "replay_fallback_clean = %d\n", g_cfg.replayFallbackClean);
   fclose(f);
   struct stat st;

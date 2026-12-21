@@ -89,6 +89,7 @@ Settings for these games come with the layer (`profiles/`, see *Default game pro
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps per eye. In heavy moments it switches to hybrid for a moment and back to replay. Sky at infinity, HUD and crosshair on the screen plane, shadows fixed. |
 | Earth Defense Force 5 | replay | `EDF5.exe.conf` | 60 fps per eye. Set the game's resolution to the same as the screen (e.g. 2560x1440), otherwise the HUD looks double. Where the game loads new pieces of the scenery it uploads data on a second GPU queue: those frames go in hybrid (`replay_uploads = fallback`), so the right eye never loses buildings; there the frame rate can dip a little. Sky at infinity, shadows fixed, lights in both eyes. |
 | Burnout Revenge (Xerenge, recompiled) | replay | `burnout.conf` | Perfect in replay: full fps in both eyes, no glitches. |
+| Forza Horizon 4 | replay | `ForzaHorizon4.exe.conf` | Set the game to 120 fps: each frame goes to one eye (60 fps per eye, real 3D). D3D12 on VKD3D-Proton. HUD, menus and minimap on the screen plane (`hud_flat`, `hud_separation`), maps and textures drawn by other cameras without shift (`unshift_offscreen`), shadow maps without shift. If it cannot hold 120 fps, the monitor at 100 Hz (game at 100 fps) gives it more margin. |
 
 Tried another game? Send the result (see `COMPATIBILITY.md`).
 
@@ -368,6 +369,7 @@ Los ajustes de estos juegos vienen con la capa (`profiles/`, ver *Perfiles prede
 | Earth Defense Force 6 | replay | `EDF6.exe.conf` | 60 fps por ojo. En momentos pesados pasa un instante a hybrid y vuelve a replay. Cielo en el infinito, HUD y mirilla en el plano de la pantalla, sombras corregidas. |
 | Earth Defense Force 5 | replay | `EDF5.exe.conf` | 60 fps por ojo. Pon la resolución del juego igual que la de la pantalla (por ejemplo 2560x1440); si no, el HUD se ve doble. Donde el juego carga piezas nuevas del escenario sube datos por una segunda cola de la gráfica: esos fotogramas van en hybrid (`replay_uploads = fallback`) y el ojo derecho nunca pierde edificios; ahí los fps pueden bajar un poco. Cielo en el infinito, sombras corregidas, luces en los dos ojos. |
 | Burnout Revenge (Xerenge, recompilado) | replay | `burnout.conf` | Perfecto en replay: todos los fps en los dos ojos, sin fallos. |
+| Forza Horizon 4 | replay | `ForzaHorizon4.exe.conf` | Pon el juego a 120 fps: cada fotograma va a un ojo (60 fps por ojo, 3D real). D3D12 sobre VKD3D-Proton. HUD, menús y minimapa en el plano de la pantalla (`hud_flat`, `hud_separation`), mapas y texturas de otras cámaras sin desplazamiento (`unshift_offscreen`), mapas de sombra sin desplazamiento. Si no aguanta 120 fps, con el monitor a 100 Hz (juego a 100 fps) tiene más margen. |
 
 ¿Has probado otro juego? Envía el resultado (ver `COMPATIBILITY.md`).
 

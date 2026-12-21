@@ -182,8 +182,70 @@ uint HudOver(uint x, uint y, uint r) {
 }
 #endif
 
+#if PASS == 3 || PASS == 4
+// hud_sync (a game at 120 fps, each frame for one eye): the right eye shows the HUD of the left
+// eye's frame. color = this frame (right eye), prev = the last frame (left eye), outc = the result.
+// PASS 3 counts which copy of the scene (before the HUD) belongs to each of the two frames; PASS 4
+// puts the left frame's HUD over this frame's scene, so the HUD is the same picture in both eyes
+// (Forza Horizon 4: its minimap scrolled between the two frames and swayed left and right).
+// stats: [20..22] samples where copy k equals this frame, [24..26] the last frame, [28] samples
+int BestSlot(uint base) {
+  uint n = pc.stats.v[28], best = 0u;
+  int s = -1;
+  for (uint k = 0u; k < 3u; ++k) {
+    if ((pc.snapMask & (1u << k)) == 0u) continue;
+    uint m = pc.stats.v[base + k];
+    if (m > best) { best = m; s = int(k); }
+  }
+  return (n > 0u && best * 20u >= n * 11u) ? s : -1;
+}
+#endif
+
 void main() {
-#if PASS == 2
+#if PASS == 3
+  uint x = gl_GlobalInvocationID.x * 16u + 8u, y = gl_GlobalInvocationID.y * 16u + 8u;
+  if (x >= pc.W || y >= pc.H) return;
+  uint i = y * pc.W + x, c = pc.color.v[i], p = pc.prev.v[i];
+  atomicAdd(pc.stats.v[28], 1u);
+  for (uint k = 0u; k < 3u; ++k) {
+    if ((pc.snapMask & (1u << k)) == 0u) continue;
+    uint sk = SnapIn(k, i);
+    if (Diff(sk, c) <= 2u) atomicAdd(pc.stats.v[20u + k], 1u);
+    if (Diff(sk, p) <= 2u) atomicAdd(pc.stats.v[24u + k], 1u);
+  }
+#elif PASS == 4
+  uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+  if (x >= pc.W || y >= pc.H) return;
+  uint i = y * pc.W + x;
+  int sNow = BestSlot(20u), sPrev = BestSlot(24u);
+  uint F1 = pc.color.v[i];
+  if (sNow < 0 || sPrev < 0 || sNow == sPrev || (pc.snapFlags & 1u) == 0u) {
+    pc.outc.v[i] = F1;  // (no copy for one of the frames: this frame as it is)
+    return;
+  }
+  uint F0 = pc.prev.v[i], S1 = SnapIn(uint(sNow), i), S0 = SnapIn(uint(sPrev), i);
+  if (Diff(S0, F0) > 2u) {
+    // the left frame's HUD here: opaque, or a translucent panel over this frame's scene
+    vec3 F = unpackUnorm4x8(F0).rgb, S = unpackUnorm4x8(S0).rgb, R = unpackUnorm4x8(S1).rgb;
+    float lf = dot(F, vec3(0.3, 0.59, 0.11)), ls = dot(S, vec3(0.3, 0.59, 0.11)), kk;
+    vec3 C;
+    if (lf <= ls) {
+      kk = lf / max(ls, 1.0e-4);
+      C = vec3(0.0);
+    } else {
+      kk = 1.0 - (lf - ls) / max(1.0 - ls, 1.0e-4);
+      C = vec3(1.0 - kk);
+    }
+    kk = clamp(kk, 0.0, 1.0);
+    vec3 err = abs(F - (S * kk + C));
+    bool panel = max(max(err.r, err.g), err.b) <= 0.12;
+    pc.outc.v[i] = panel ? packUnorm4x8(vec4(clamp(F + (R - S) * kk, 0.0, 1.0), 1.0)) : F0;
+  } else if (Diff(S1, F1) > 2u) {
+    pc.outc.v[i] = S1;  // this frame's HUD where the left frame had none: the scene alone
+  } else {
+    pc.outc.v[i] = F1;
+  }
+#elif PASS == 2
   // one invocation per sample of a 16-pixel grid
   uint x = gl_GlobalInvocationID.x * 16u + 8u, y = gl_GlobalInvocationID.y * 16u + 8u;
   if (x >= pc.W || y >= pc.H) return;
