@@ -91,6 +91,7 @@ Settings for these games come with the layer (`profiles/`, see *Default game pro
 | Burnout Revenge (Xerenge, recompiled) | replay | `burnout.conf` | Perfect in replay: full fps in both eyes, no glitches. |
 | Forza Horizon 4 | replay | `ForzaHorizon4.exe.conf` | Set the game to 120 fps: each frame goes to one eye (60 fps per eye, real 3D). D3D12 on VKD3D-Proton. HUD, menus and minimap on the screen plane (`hud_flat`, `hud_separation`), maps and textures drawn by other cameras without shift (`unshift_offscreen`), shadow maps without shift. If it cannot hold 120 fps, the monitor at 100 Hz (game at 100 fps) gives it more margin. |
 | Moto Racer 4 | replay | `Racer-Win64-Shipping.exe.conf` | Races in full 3D, 60 fps per eye. The screens before a race wait for the GPU mid-frame and cannot be replayed: those frames go one per eye, never to hybrid (`replay_fallback = hud`); menus flat (`flat_menus`). A few texts before the race may still look double. |
+| SiN: Reloaded | replay | `SiNReloaded.exe.conf` | Every frame replayed: 60 fps per eye. |
 
 Tried another game? Send the result (see `COMPATIBILITY.md`).
 
@@ -372,6 +373,7 @@ Los ajustes de estos juegos vienen con la capa (`profiles/`, ver *Perfiles prede
 | Burnout Revenge (Xerenge, recompilado) | replay | `burnout.conf` | Perfecto en replay: todos los fps en los dos ojos, sin fallos. |
 | Forza Horizon 4 | replay | `ForzaHorizon4.exe.conf` | Pon el juego a 120 fps: cada fotograma va a un ojo (60 fps por ojo, 3D real). D3D12 sobre VKD3D-Proton. HUD, menús y minimapa en el plano de la pantalla (`hud_flat`, `hud_separation`), mapas y texturas de otras cámaras sin desplazamiento (`unshift_offscreen`), mapas de sombra sin desplazamiento. Si no aguanta 120 fps, con el monitor a 100 Hz (juego a 100 fps) tiene más margen. |
 | Moto Racer 4 | replay | `Racer-Win64-Shipping.exe.conf` | Carreras en 3D completo, 60 fps por ojo. Las pantallas de antes de la carrera esperan a la gráfica a mitad de fotograma y no se pueden repetir: esos fotogramas van uno a cada ojo, nunca a hybrid (`replay_fallback = hud`); menús planos (`flat_menus`). Algún texto de antes de la carrera aún puede verse doble. |
+| SiN: Reloaded | replay | `SiNReloaded.exe.conf` | Todos los fotogramas en replay: 60 fps por ojo. |
 
 ¿Has probado otro juego? Envía el resultado (ver `COMPATIBILITY.md`).
 
